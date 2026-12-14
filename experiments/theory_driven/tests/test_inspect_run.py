@@ -167,3 +167,47 @@ def test_cli_json_and_text(tmp_path, capsys):
 def test_summary_table_projects_columns():
     rows = ir.summary_table([{"a": 1, "b": 2}], ["b", "c"])
     assert rows == [{"b": 2, "c": None}]
+
+
+def test_empty_run_dir_yields_zero_report_without_error(tmp_path):
+    root = tmp_path / "empty"
+    root.mkdir()
+    report = ir.inspect_run(root)
+
+    assert report["overview"]["runs"] == 0
+    assert report["overview"]["lm_attempts"] == 0
+    assert report["overview"]["warnings"] == []
+    assert report["cost"]["total"] == Decimal("0")
+    assert report["arms"] == []
+    assert report["failures"]["runs_by_status"] == {}
+
+    assert ir.main([str(root), "--csv"]) == 0
+
+
+def test_csv_writes_per_arm_table_to_stdout_only(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    before = _digests(root)
+    assert ir.main([str(root), "--csv"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == ",".join(ir.ARM_COLUMNS)
+    rows = {line.split(",")[0]: line.split(",") for line in lines[1:]}
+    assert set(rows) == {"P", "M@half_no_regress"}
+    p = dict(zip(ir.ARM_COLUMNS, rows["P"]))
+    assert p["proposals"] == "2" and p["cost"] == "0.3" and p["survival_rate"] == "0.5"
+    assert _digests(root) == before
+
+
+def test_csv_and_json_are_mutually_exclusive(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    with pytest.raises(SystemExit) as exc:
+        ir.main([str(root), "--csv", "--json"])
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_empty_run_dir_csv_has_header_only(tmp_path, capsys):
+    root = tmp_path / "empty"
+    root.mkdir()
+    assert ir.main([str(root), "--csv"]) == 0
+    assert capsys.readouterr().out.splitlines() == [",".join(ir.ARM_COLUMNS)]
+

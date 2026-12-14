@@ -25,6 +25,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import sys
@@ -34,6 +35,10 @@ from pathlib import Path
 from typing import Any
 
 SECTIONS = ("overview", "cost", "arms", "failures")
+ARM_COLUMNS = [
+    "arm", "runs", "proposals", "survived", "rejected", "survival_rate",
+    "gepa_candidates", "gepa_accepted", "gepa_rejected", "gepa_pending", "calls", "cost",
+]
 
 
 # --------------------------------------------------------------------------- loading
@@ -333,6 +338,18 @@ def format_table(rows: list[dict[str, Any]], columns: list[str]) -> str:
     return "\n".join(lines)
 
 
+def write_arms_csv(rows: list[dict[str, Any]], out: Any = None) -> None:
+    """Write the per-arm table as CSV (default: stdout). Writes nothing to disk."""
+    writer = csv.writer(out if out is not None else sys.stdout, lineterminator="\n")
+    writer.writerow(ARM_COLUMNS)
+    for row in summary_table(rows, ARM_COLUMNS):
+        writer.writerow(["" if row[c] is None else _jsonable_cell(row[c]) for c in ARM_COLUMNS])
+
+
+def _jsonable_cell(value: Any) -> Any:
+    return str(value) if isinstance(value, Decimal) else value
+
+
 def _fmt(value: Any) -> str:
     if value is None:
         return "-"
@@ -399,10 +416,7 @@ def _render_text(report: dict[str, Any], section: str) -> str:
             ["role", "total", "counted", "missing"]))
     if section in ("arms", "all"):
         out.append("\nper-arm proposal/survival:")
-        out.append(format_table(report["arms"], [
-            "arm", "runs", "proposals", "survived", "rejected", "survival_rate",
-            "gepa_candidates", "gepa_accepted", "gepa_rejected", "gepa_pending", "calls", "cost",
-        ]))
+        out.append(format_table(report["arms"], ARM_COLUMNS))
     if section in ("failures", "all"):
         f = report["failures"]
         out.append(f"\nruns by status: {f['runs_by_status']}")
@@ -418,7 +432,9 @@ def _render_text(report: dict[str, Any], section: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only offline inspector for run directories.")
     parser.add_argument("run_dir", help="results directory containing run JSON, lm_calls/, epistemic_events/")
-    parser.add_argument("--json", action="store_true", help="emit the structured report as JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit the structured report as JSON")
+    output.add_argument("--csv", action="store_true", help="write the per-arm table as CSV to stdout")
     parser.add_argument("--section", choices=(*SECTIONS, "all"), default="all")
     args = parser.parse_args(argv)
     try:
@@ -426,7 +442,9 @@ def main(argv: list[str] | None = None) -> int:
     except NotADirectoryError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    if args.json:
+    if args.csv:
+        write_arms_csv(report["arms"])
+    elif args.json:
         payload = report if args.section == "all" else {"root": report["root"], args.section: report[args.section]}
         print(json.dumps(_jsonable(payload), indent=2, sort_keys=True))
     else:
