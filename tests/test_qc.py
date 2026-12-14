@@ -62,8 +62,6 @@ def run_qc():
         reports.append(f"Mode {mode}: Avg Score={avg_score}")
 
     # Meta-dialectic synthesis of QC results
-    meta_thesis = "The diaspy package adheres well to specs, enabling truthful dialectical LLM interactions."
-    meta_antithesis = "Potential gaps: Sparse training data may lead to hallucinations; expand for multi-model support."
     meta_synthesis = dspy.ChainOfThought("Synthesize: thesis={meta_thesis}, antithesis={meta_antithesis} into final QC assessment").synthesis  # Simple CoT for meta
     final_report = "\n".join(reports) + f"\nMeta-Synthesis: {meta_synthesis}"
     print(final_report)
