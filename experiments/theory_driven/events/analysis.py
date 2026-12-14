@@ -332,3 +332,37 @@ class EventAnalyzer:
             "arms": arm_metrics,
             "comparisons": comparisons
         }
+
+
+def format_arm_comparison(comparison):
+    """Render a plain ASCII aligned table for the output of compare_arm_events(comparison).
+
+    Args:
+        comparison (dict): The dict output of compare_arm_events with keys 'arms' and 'comparisons'.
+
+    Returns:
+        str: ASCII table string summarizing the comparison deltas.
+    """
+    headers = ["Comparison", "Step Count Delta", "Progressive Ratio Delta", "Survival Pass Rate Delta"]
+    rows = []
+    for key, metrics in comparison.get("comparisons", {}).items():
+        rows.append([
+            key,
+            str(metrics["step_count_delta"]),
+            f"{metrics['progressive_ratio_delta']:.3f}",
+            f"{metrics['survival_pass_rate_delta']:.3f}"
+        ])
+
+    # Calculate column widths including headers
+    col_widths = [max(len(str(row[i])) for row in ([headers] + rows)) for i in range(len(headers))]
+
+    # Create format string for each row
+    fmt_string = "  ".join(f"{{:<{w}}}" for w in col_widths)
+
+    # Compose output
+    lines = [fmt_string.format(*headers)]
+    lines.append("  ".join("-" * w for w in col_widths))
+    for row in rows:
+        lines.append(fmt_string.format(*row))
+
+    return "\n".join(lines)
