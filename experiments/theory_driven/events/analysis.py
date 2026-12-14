@@ -244,3 +244,91 @@ class EventAnalyzer:
                         evolution[cc.clause_id].append(cc.credence_after or cc.credence_before)
         
         return dict(evolution)
+    
+    
+    def compare_cross_arm_events(self, arm_events_dict: Dict[str, 'EventAnalyzer']) -> Dict[str, Any]:
+        """Compare events across multiple arms.
+        
+        Args:
+            arm_events_dict: Dict mapping arm_name -> EventAnalyzer
+            
+        Returns:
+            Dict with per-arm metrics and pairwise comparisons
+        """
+        if not arm_events_dict:
+            return {
+                "error": "No arms provided for comparison",
+                "arms": {},
+                "comparisons": {}
+            }
+            
+        # Collect per-arm metrics
+        arm_metrics = {}
+        
+        for arm_name, analyzer in arm_events_dict.items():
+            # Get step counts
+            step_count = sum(
+                1 for event in analyzer.events 
+                if event.event_type == "optimization_step" and event.step
+            )
+            
+            # Get Lakatos label distribution
+            lakatos_counts = analyzer.count_by_lakatos_label()
+            
+            # Calculate survival pass rate
+            survival_passed = 0
+            survival_total = 0
+            for event in analyzer.events:
+                if (event.event_type == "optimization_step" and event.step and 
+                    event.step.test_outcome.survival_check):
+                    survival_total += 1
+                    if event.step.test_outcome.survived:
+                        survival_passed += 1
+            
+            survival_pass_rate = (
+                survival_passed / survival_total if survival_total > 0 else 0.0
+            )
+            
+            arm_metrics[arm_name] = {
+                "step_count": step_count,
+                "lakatos_distribution": lakatos_counts,
+                "survival_pass_rate": survival_pass_rate,
+                "survival_passed": survival_passed,
+                "survival_total": survival_total
+            }
+        
+        # Calculate pairwise comparisons
+        comparisons = {}
+        arm_names = list(arm_events_dict.keys())
+        
+        for i, arm_a in enumerate(arm_names):
+            for arm_b in arm_names[i+1:]:
+                # Step count delta
+                step_delta = (arm_metrics[arm_a]["step_count"] - 
+                             arm_metrics[arm_b]["step_count"])
+                
+                # Progressive ratio deltas
+                prog_a = arm_metrics[arm_a]["lakatos_distribution"].get(LakatosLabel.PROGRESSIVE, 0)
+                total_a = sum(arm_metrics[arm_a]["lakatos_distribution"].values())
+                ratio_a = prog_a / total_a if total_a > 0 else 0.0
+                
+                prog_b = arm_metrics[arm_b]["lakatos_distribution"].get(LakatosLabel.PROGRESSIVE, 0)
+                total_b = sum(arm_metrics[arm_b]["lakatos_distribution"].values())
+                ratio_b = prog_b / total_b if total_b > 0 else 0.0
+                
+                progressive_ratio_delta = ratio_a - ratio_b
+                
+                # Survival pass rate delta
+                survival_delta = (arm_metrics[arm_a]["survival_pass_rate"] - 
+                                 arm_metrics[arm_b]["survival_pass_rate"])
+                
+                comparisons[f"{arm_a}_vs_{arm_b}"] = {
+                    "step_count_delta": step_delta,
+                    "progressive_ratio_delta": progressive_ratio_delta,
+                    "survival_pass_rate_delta": survival_delta
+                }
+        
+        return {
+            "arms": arm_metrics,
+            "comparisons": comparisons
+        }
