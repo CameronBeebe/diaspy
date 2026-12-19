@@ -65,3 +65,20 @@ estimate is assumption-based, not a live quote or guaranteed billing bound.
 
 Only stage 0 is runnable here; pilot arms/benchmarks and statistical analyses
 are not validated for real experiments.
+
+## Read the Stage 0 comparison without running models
+
+```sh
+python -m experiments.theory_driven.analysis.stage0_report RESULTS_DIR --markdown
+```
+
+A baseline comparison requires exactly one successful row per expected arm,
+matching benchmark, seed, optimization budget and held-out size. Keep each
+intended Stage 0 cohort in its own directory. A mixed directory, incomplete
+cohort, or a run missing provenance fields is still inspectable, but the
+report does not select a winner (`beat_baseline.any` is null in JSON).
+Duplicated results are not resolved by timestamp or by best score. Archive
+means and recorded costs are descriptive; comparison cost excludes failed
+attempts and uses only the matched scored result. Matching these fields
+does not authenticate a run manifest, establish identical model settings
+across arms, or turn the single-seed smoke test into a replicated result.

@@ -5,9 +5,9 @@ Stage 0 compares stock GEPA (arm ``A``) against the dialectical/Lakatosian arms
 directory. For every arm it reports:
 
 - held-out ``test_mean`` F1 (mean over scored runs),
-- F1 delta vs the stock GEPA baseline ``A``,
+- F1 delta vs the stock GEPA baseline ``A`` only for an unambiguous single seed,
 - optimization calls and overshoot calls (``budget_stats``),
-- exact ``Decimal`` cost summed over the arm's runs,
+- exact ``Decimal`` archive cost and separate matched-result cost,
 - survival pass rate and progressive (Lakatos) ratio from epistemic events.
 
 Reuses ``inspect_run.load_run`` / ``apply_filters``,
@@ -41,7 +41,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable
 
-from experiments.theory_driven.analysis.inspect_run import apply_filters, load_run
+from experiments.theory_driven.analysis.inspect_run import apply_filters, load_run, to_decimal
 from experiments.theory_driven.analysis.seed_audit import audit_seeds
 from experiments.theory_driven.events.analysis import EventAnalyzer
 from experiments.theory_driven.events.schema import EpistemicEvent, LakatosLabel
@@ -51,7 +51,7 @@ BASELINE_ARM = "A"
 
 ARM_COLUMNS = [
     "arm", "runs", "scored_runs", "test_mean", "f1_delta_vs_A",
-    "optimization_calls", "overshoot_calls", "cost", "survival_pass_rate",
+    "optimization_calls", "overshoot_calls", "cost", "comparison_cost", "survival_pass_rate",
     "progressive_ratio",
 ]
 
@@ -91,10 +91,10 @@ def _mean(values: list[float]) -> float | None:
 
 
 def _cost_efficiency(row: dict[str, Any]) -> float | None:
-    """test_mean per dollar; None when cost is missing, zero, or unscored."""
-    cost = row.get("cost")
+    """Matched result's test mean per dollar; None if unavailable or zero-cost."""
+    cost = row.get("comparison_cost")
     dollars = float(cost) if isinstance(cost, Decimal) else None
-    mean = row.get("test_mean")
+    mean = row.get("comparison_test_mean")
     if not dollars or dollars <= 0 or mean is None:
         return None
     return mean / dollars
@@ -158,6 +158,42 @@ def _progressive_metrics(analyzer: EventAnalyzer) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- report
 
+def _comparison_cohort(
+    wanted: list[str], results_by_arm: dict[str, list[dict[str, Any]]]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Accept an unambiguous single-seed directory, never choose between reruns."""
+    problems: list[str] = []
+    selected: dict[str, dict[str, Any]] = {}
+    if BASELINE_ARM not in wanted or len(set(wanted)) < 2:
+        problems.append("comparison requires the baseline and at least one other arm")
+    for arm in wanted:
+        successes = [row for row in results_by_arm[arm] if row.get("status") == "success"]
+        if len(successes) != 1:
+            problems.append(f"{arm}: expected one successful result, found {len(successes)}")
+            continue
+        row = successes[0]
+        if (
+            not isinstance(row.get("benchmark"), str) or not row["benchmark"]
+            or _int_or_none(row.get("seed")) is None
+            or (_int_or_none(row.get("budget")) or 0) <= 0
+            or (_int_or_none(row.get("test_size")) or 0) <= 0
+            or _finite(row.get("test_mean")) is None
+            or not isinstance(row.get("config_hash"), str) or not row["config_hash"]
+        ):
+            problems.append(f"{arm}: missing score or cohort metadata")
+            continue
+        selected[arm] = row
+    if not problems:
+        fields = ("benchmark", "seed", "budget", "test_size")
+        base = selected[BASELINE_ARM]
+        for arm, row in selected.items():
+            differing = [field for field in fields if row[field] != base[field]]
+            if differing:
+                problems.append(f"{arm}: differs from baseline in {', '.join(differing)}")
+    return ({} if problems else selected), problems
+
+
+
 def stage0_report(
     run_dir: str | Path,
     arms: Iterable[str] | None = None,
@@ -166,7 +202,8 @@ def stage0_report(
 
     Compares stock GEPA (``A``) against the dialectical/Lakatosian arms. Only the
     stage-0 arms are reported; other arms in the directory are ignored. Arms with
-    no result rows are omitted. Read-only: the directory is never written.
+    no result rows are omitted. Archive metrics are always descriptive; deltas
+    require one unambiguous matched result per requested arm. The directory is never written.
     """
     wanted = list(STAGE0_ARMS if arms is None else arms)
     data = apply_filters(load_run(run_dir), arms=wanted)
@@ -184,17 +221,9 @@ def stage0_report(
             results_by_arm[str(arm)].append(row)
 
     arms_seen = [arm for arm in wanted if results_by_arm.get(arm)]
-    baseline = results_by_arm.get(BASELINE_ARM) if BASELINE_ARM in wanted else None
-
-    def baseline_mean() -> float | None:
-        scores = [
-            score for row in (baseline or [])
-            if row.get("status") == "success"
-            for score in [_finite(row.get("test_mean"))] if score is not None
-        ]
-        return _mean(scores)
-
-    base_mean = baseline_mean() if BASELINE_ARM in wanted else None
+    selected, problems = _comparison_cohort(wanted, results_by_arm)
+    warnings.extend(problems)
+    base_mean = selected[BASELINE_ARM]["test_mean"] if selected else None
 
     rows: list[dict[str, Any]] = []
     for arm in arms_seen:
@@ -218,14 +247,17 @@ def stage0_report(
         analyzer = analyzers[arm]
         survival = _survival_metrics(analyzer)
         progressive = _progressive_metrics(analyzer)
-        delta = None
-        if mean is not None and base_mean is not None:
-            delta = mean - base_mean
+        selected_row = selected.get(arm, {})
+        comparison_mean = _finite(selected_row.get("test_mean"))
+        comparison_cost = to_decimal((selected_row.get("budget_stats") or {}).get("total_cost"))
+        delta = None if comparison_mean is None or base_mean is None else comparison_mean - base_mean
         rows.append({
             "arm": arm,
             "runs": len(arm_rows),
             "scored_runs": len(scores),
             "test_mean": mean,
+            "comparison_test_mean": comparison_mean,
+            "comparison_cost": comparison_cost,
             "f1_delta_vs_A": delta,
             "optimization_calls": opt_calls if opt_counted else None,
             "optimization_calls_missing": opt_missing,
@@ -259,7 +291,8 @@ def stage0_report(
         "baseline_arm": BASELINE_ARM if BASELINE_ARM in wanted else None,
         "arms": rows,
         "beat_baseline": {
-            "any": bool(beat),
+            "status": "matched_single_seed" if selected else "not_evaluated",
+            "any": bool(beat) if selected else None,
             "arms": beat,
         },
         "warnings": warnings,
@@ -297,7 +330,7 @@ def render_text(report: dict[str, Any]) -> str:
     out += [f"warning: {w}" for w in report["warnings"]]
     rows = _plain_rows(report)
     if not rows:
-        out.append("\nno stage-0 arms with runs in this directory")
+        out.append("\nno stage-0 arms with runs in this directory; comparison not evaluated")
         return "\n".join(out)
     headers = ARM_COLUMNS
     widths = [max(len(h), *(len(_fmt(row.get(h))) for row in rows)) for h in headers]
@@ -308,8 +341,10 @@ def render_text(report: dict[str, Any]) -> str:
         out.append("  ".join(_fmt(row.get(h)).ljust(w) for h, w in zip(headers, widths)))
     out.append("")
     beat = report["beat_baseline"]
-    if beat["any"]:
-        out.append("arms beating stock GEPA baseline:")
+    if beat["status"] == "not_evaluated":
+        out.append("comparison not evaluated: no unambiguous matched single-seed cohort")
+    elif beat["any"]:
+        out.append("arms beating stock GEPA baseline on this seed:")
         for item in beat["arms"]:
             efficiency = _fmt(item.get("cost_efficiency_test_mean_per_dollar"))
             out.append(
@@ -320,23 +355,25 @@ def render_text(report: dict[str, Any]) -> str:
         out.append("no arm beat the stock GEPA baseline (A)")
     out.append("")
     out.append("survival checks and Lakatos labels come from epistemic events;")
-    out.append("cost is the exact Decimal sum of run budget_stats.total_cost.")
+    out.append("test_mean and cost summarize the archive; comparison_cost counts only the matched result.")
     return "\n".join(out)
 
 
 def render_markdown(report: dict[str, Any]) -> str:
     rows = _plain_rows(report)
     if not rows:
-        return "No stage-0 arms with runs in this directory."
+        return "No stage-0 arms with runs in this directory; comparison not evaluated."
     headers = ARM_COLUMNS
     lines = ["| " + " | ".join(headers) + " |",
              "|" + "|".join([" --- "] * len(headers)) + "|"]
     for row in rows:
         lines.append("| " + " | ".join(_fmt(row.get(h)) for h in headers) + " |")
     beat = report["beat_baseline"]
-    if beat["any"]:
+    if beat["status"] == "not_evaluated":
+        lines += ["", "Comparison not evaluated: no unambiguous matched single-seed cohort."]
+    elif beat["any"]:
         lines.append("")
-        lines.append("Arms beating stock GEPA baseline:")
+        lines.append("Arms beating stock GEPA baseline on this seed:")
         for item in beat["arms"]:
             efficiency = _fmt(item.get("cost_efficiency_test_mean_per_dollar"))
             lines.append(
@@ -348,6 +385,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("No arm beat the stock GEPA baseline (A).")
     lines.append("")
     lines.append(f"baseline arm: {report['baseline_arm']}")
+    lines.append("Test mean and cost summarize the archive; comparison cost counts only the matched result.")
     for warning in report["warnings"]:
         lines.append(f"warning: {warning}")
     return "\n".join(lines)
