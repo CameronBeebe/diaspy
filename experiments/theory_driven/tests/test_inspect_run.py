@@ -123,6 +123,54 @@ def test_per_arm_proposal_and_survival_breakdown(tmp_path):
     assert (m["gepa_candidates"], m["gepa_accepted"], m["gepa_pending"]) == (2, 1, 1)
 
 
+def test_seed_stability_top_level_and_overview_untouched(tmp_path):
+    report = ir.inspect_run(_build_run(tmp_path / "run"))
+    assert "seed_stability" not in report["overview"]
+    assert set(report) >= {"root", "overview", "cost", "arms", "failures", "runs",
+                           "seed_stability"}
+    stability = {row["arm"]: row for row in report["seed_stability"]}
+
+    p = stability["P"]
+    assert (p["runs"], p["seed_count"], p["scored"], p["missing"]) == (1, 1, 1, 0)
+    assert p["min"] == p["max"] == p["mean"] == pytest.approx(0.5)
+
+    m = stability["M@half_no_regress"]
+    assert (m["runs"], m["seed_count"], m["scored"], m["missing"]) == (1, 1, 0, 1)
+    assert m["min"] is None and m["max"] is None and m["mean"] is None
+
+
+def test_seed_stability_multi_seed_and_missing_scores():
+    report = {"runs": [
+        {"arm": "P", "seed": 0, "test_mean": 0.4},
+        {"arm": "P", "seed": 1, "test_mean": 0.6},
+        {"arm": "P", "seed": 2, "test_mean": None},
+        {"arm": "P", "seed": 3, "test_mean": float("nan")},
+        {"arm": "P", "seed": 4, "test_mean": True},
+        {"arm": "solo", "seed": 0, "test_mean": 0.75},
+        {"arm": "empty", "seed": 0, "test_mean": None},
+    ]}
+    stability = {row["arm"]: row for row in ir.seed_stability(report)}
+
+    p = stability["P"]
+    assert (p["runs"], p["seed_count"], p["scored"], p["missing"]) == (5, 5, 2, 3)
+    assert p["min"] == pytest.approx(0.4)
+    assert p["max"] == pytest.approx(0.6)
+    assert p["mean"] == pytest.approx(0.5)
+
+    solo = stability["solo"]
+    assert (solo["scored"], solo["missing"]) == (1, 0)
+    assert solo["min"] == solo["max"] == solo["mean"] == pytest.approx(0.75)
+
+    empty = stability["empty"]
+    assert (empty["scored"], empty["missing"]) == (0, 1)
+    assert empty["min"] is None and empty["max"] is None and empty["mean"] is None
+
+
+def test_seed_stability_empty_report():
+    assert ir.seed_stability({"runs": []}) == []
+    assert ir.seed_stability({}) == []
+
+
 def test_failure_slices(tmp_path):
     report = ir.inspect_run(_build_run(tmp_path / "run"))
     failures = report["failures"]

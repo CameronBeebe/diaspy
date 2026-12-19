@@ -321,6 +321,49 @@ def failure_slices(data: dict[str, Any], top: int = 5) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- stability
+
+def seed_stability(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per-arm seed spread of ``test_mean`` from the report's run rows.
+
+    Read-only; operates on the already-loaded report. Missing or non-finite
+    scores are excluded from min/max/mean and counted under ``missing``.
+    Arms with no scored runs report min/max/mean of None; a single scored
+    seed yields min == max == mean. Never raises on empty input.
+    """
+    by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in report.get("runs") or []:
+        arm = row.get("arm")
+        by_arm[str(arm) if arm is not None else ""].append(row)
+
+    rows: list[dict[str, Any]] = []
+    for arm in sorted(by_arm):
+        entries = by_arm[arm]
+        seeds = {row.get("seed") for row in entries}
+        scores: list[float] = []
+        missing = 0
+        for row in entries:
+            value = row.get("test_mean")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                missing += 1
+                continue
+            if not math.isfinite(value):
+                missing += 1
+                continue
+            scores.append(float(value))
+        rows.append({
+            "arm": arm,
+            "runs": len(entries),
+            "seed_count": len(seeds),
+            "scored": len(scores),
+            "missing": missing,
+            "min": min(scores) if scores else None,
+            "max": max(scores) if scores else None,
+            "mean": (sum(scores) / len(scores)) if scores else None,
+        })
+    return rows
+
+
 # --------------------------------------------------------------------------- tables
 
 def summary_table(rows: list[dict[str, Any]], columns: list[str]) -> list[dict[str, Any]]:
@@ -364,7 +407,7 @@ def inspect_run(run_dir: str | Path) -> dict[str, Any]:
     """Structured, JSON-compatible-ish report (Decimal for exact costs)."""
     data = load_run(run_dir)
     arms = arm_breakdown(data)
-    return {
+    report = {
         "root": data["root"],
         "overview": {
             "runs": len(data["results"]),
@@ -382,6 +425,8 @@ def inspect_run(run_dir: str | Path) -> dict[str, Any]:
             ["arm", "benchmark", "budget", "seed", "status", "test_mean"],
         ),
     }
+    report["seed_stability"] = seed_stability(report)
+    return report
 
 
 def _jsonable(value: Any) -> Any:
@@ -406,6 +451,12 @@ def _render_text(report: dict[str, Any], section: str) -> str:
             f"lm_attempts={o['lm_attempts']} events={o['events']} ledger_rows={o['ledger_rows']}"
         )
         out += [f"warning: {w}" for w in o["warnings"]]
+        stability = report.get("seed_stability") or []
+        if stability:
+            out.append("\nper-arm seed stability (test_mean):")
+            out.append(format_table(stability,
+                                    ["arm", "runs", "seed_count", "scored", "missing",
+                                     "min", "max", "mean"]))
     if section in ("cost", "all"):
         c = report["cost"]
         out.append(f"\nLM cost total={c['total']} counted={c['counted']} missing={c['missing']}")
