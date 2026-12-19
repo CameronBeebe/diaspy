@@ -366,3 +366,70 @@ def format_arm_comparison(comparison):
         lines.append(fmt_string.format(*row))
 
     return "\n".join(lines)
+
+
+def format_arm_comparison_markdown(
+    comparison: Dict[str, Any],
+    *,
+    highlight_threshold: float = 0.10,
+) -> str:
+    """Render a GitHub-flavored Markdown table for compare_arm_events output.
+
+    Each pairwise comparison becomes a row. Rows whose
+    ``abs(progressive_ratio_delta) >= highlight_threshold`` or whose
+    ``abs(survival_pass_rate_delta) >= highlight_threshold`` are flagged in the
+    ``Flag`` column so they stand out. With no pairwise comparisons, a concise
+    Markdown note is returned instead of a table.
+
+    Args:
+        comparison (dict): The dict output of compare_arm_events with keys 'arms' and 'comparisons'.
+        highlight_threshold (float): Minimum absolute delta (inclusive) that flags a row. Must be >= 0.
+
+    Returns:
+        str: GitHub-flavored Markdown table string, or a note when there is nothing to compare.
+
+    Raises:
+        ValueError: If highlight_threshold is negative.
+    """
+    if highlight_threshold < 0:
+        raise ValueError(
+            f"highlight_threshold must be >= 0, got {highlight_threshold}"
+        )
+
+    comparisons = comparison.get("comparisons") or {}
+    if not comparisons:
+        return "No arm comparisons to report."
+
+    headers = [
+        "Comparison",
+        "Step Count Delta",
+        "Progressive Ratio Delta",
+        "Survival Pass Rate Delta",
+        "Flag",
+    ]
+
+    rows = []
+    for key, metrics in comparisons.items():
+        step_delta = metrics.get("step_count_delta", 0)
+        prog_delta = float(metrics.get("progressive_ratio_delta", 0.0))
+        surv_delta = float(metrics.get("survival_pass_rate_delta", 0.0))
+
+        flagged = (
+            abs(prog_delta) >= highlight_threshold
+            or abs(surv_delta) >= highlight_threshold
+        )
+
+        rows.append([
+            key,
+            str(step_delta),
+            f"{prog_delta:.3f}",
+            f"{surv_delta:.3f}",
+            "⚠" if flagged else "",
+        ])
+
+    lines = ["| " + " | ".join(headers) + " |"]
+    lines.append("|" + "|".join([" --- "] * len(headers)) + "|")
+    for row in rows:
+        lines.append("| " + " | ".join(row) + " |")
+
+    return "\n".join(lines)

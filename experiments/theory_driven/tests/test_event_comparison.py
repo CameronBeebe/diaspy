@@ -1,5 +1,7 @@
 """Test cross-arm event comparison functionality."""
 
+import copy
+
 import pytest
 from typing import List
 
@@ -13,6 +15,7 @@ from experiments.theory_driven.events import (
     LakatosLabel,
     EpistemicEvent,
 )
+from experiments.theory_driven.events.analysis import format_arm_comparison_markdown
 
 
 def create_mock_events_for_arm(arm_name: str, num_steps: int = 3) -> List[EpistemicEvent]:
@@ -228,6 +231,204 @@ def test_compare_cross_arm_events_no_survival_checks():
     # Should handle zero survival checks gracefully
     assert result["arms"]["arm_a"]["survival_total"] == 0
     assert result["arms"]["arm_a"]["survival_pass_rate"] == 0.0
+
+
+def test_markdown_empty_comparisons_returns_note():
+    """Empty comparisons yield a concise Markdown note, not a table or crash."""
+    result = format_arm_comparison_markdown({"arms": {}, "comparisons": {}})
+    assert result == "No arm comparisons to report."
+    # Missing key and falsy comparisons behave the same way.
+    assert format_arm_comparison_markdown({}) == "No arm comparisons to report."
+    assert format_arm_comparison_markdown(
+        {"arms": {}, "comparisons": None}
+    ) == "No arm comparisons to report."
+    assert format_arm_comparison_markdown(
+        {"error": "No arms provided for comparison"}
+    ) == "No arm comparisons to report."
+
+
+def test_markdown_row_content_and_flags():
+    """Rows render deltas and the Flag column marks highlighted rows."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": -2,
+                "progressive_ratio_delta": 0.5,
+                "survival_pass_rate_delta": 0.0,
+            },
+            "c_vs_d": {
+                "step_count_delta": 1,
+                "progressive_ratio_delta": 0.05,
+                "survival_pass_rate_delta": 0.02,
+            },
+        },
+    }
+    result = format_arm_comparison_markdown(comparison)
+    lines = result.split("\n")
+    assert lines[0] == (
+        "| Comparison | Step Count Delta | Progressive Ratio Delta "
+        "| Survival Pass Rate Delta | Flag |"
+    )
+    assert lines[1] == "| --- | --- | --- | --- | --- |"
+    assert "| a_vs_b | -2 | 0.500 | 0.000 | ⚠ |" in lines
+    assert "| c_vs_d | 1 | 0.050 | 0.020 |  |" in lines
+
+
+def test_markdown_flags_on_survival_delta():
+    """A row is flagged when abs(survival_pass_rate_delta) >= threshold."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.0,
+                "survival_pass_rate_delta": -0.25,
+            },
+        },
+    }
+    lines = format_arm_comparison_markdown(comparison).split("\n")
+    assert lines[2].endswith("⚠ |")
+
+
+def test_markdown_flags_boundary_inclusive():
+    """Deltas exactly equal to highlight_threshold are flagged."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "exact_prog": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.10,
+                "survival_pass_rate_delta": 0.0,
+            },
+            "exact_surv": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.0,
+                "survival_pass_rate_delta": -0.10,
+            },
+            "below": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.099,
+                "survival_pass_rate_delta": 0.099,
+            },
+        },
+    }
+    lines = format_arm_comparison_markdown(comparison).split("\n")
+    assert lines[2].endswith("⚠ |")  # exact_prog
+    assert lines[3].endswith("⚠ |")  # exact_surv
+    assert lines[4].endswith("|  |")
+
+
+def test_markdown_custom_threshold():
+    """highlight_threshold is keyword-only and shifts which rows flag."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.5,
+                "survival_pass_rate_delta": 0.0,
+            },
+        },
+    }
+    default_lines = format_arm_comparison_markdown(comparison).split("\n")
+    assert default_lines[2].endswith("⚠ |")
+    strict_lines = format_arm_comparison_markdown(
+        comparison, highlight_threshold=0.6
+    ).split("\n")
+    assert strict_lines[2].endswith("|  |")
+    loose_lines = format_arm_comparison_markdown(
+        comparison, highlight_threshold=0.4
+    ).split("\n")
+    assert loose_lines[2].endswith("⚠ |")
+
+
+def test_markdown_threshold_is_keyword_only():
+    """highlight_threshold cannot be passed positionally."""
+    comparison = {"arms": {}, "comparisons": {}}
+    with pytest.raises(TypeError):
+        format_arm_comparison_markdown(comparison, 0.5)
+
+
+def test_markdown_negative_threshold_raises():
+    """A negative highlight_threshold raises ValueError."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.5,
+                "survival_pass_rate_delta": 0.0,
+            },
+        },
+    }
+    with pytest.raises(ValueError):
+        format_arm_comparison_markdown(comparison, highlight_threshold=-0.1)
+    # Even with nothing to compare, validation still applies.
+    with pytest.raises(ValueError):
+        format_arm_comparison_markdown(
+            {"arms": {}, "comparisons": {}}, highlight_threshold=-1e-9
+        )
+
+
+def test_markdown_zero_threshold_allowed():
+    """highlight_threshold == 0 is valid and flags every row inclusive of zero deltas."""
+    comparison = {
+        "arms": {},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": 0,
+                "progressive_ratio_delta": 0.0,
+                "survival_pass_rate_delta": 0.0,
+            },
+        },
+    }
+    lines = format_arm_comparison_markdown(
+        comparison, highlight_threshold=0
+    ).split("\n")
+    assert lines[2].endswith("⚠ |")
+
+
+def test_markdown_is_read_only():
+    """The formatter must not mutate the comparison dict."""
+    comparison = {
+        "arms": {"arm_a": {"step_count": 3}},
+        "comparisons": {
+            "a_vs_b": {
+                "step_count_delta": -2,
+                "progressive_ratio_delta": 0.5,
+                "survival_pass_rate_delta": 0.25,
+            },
+        },
+    }
+    snapshot = copy.deepcopy(comparison)
+    format_arm_comparison_markdown(comparison)
+    assert comparison == snapshot
+
+
+def test_markdown_end_to_end_with_compare_cross_arm_events():
+    """Formatter flags rows produced by compare_cross_arm_events."""
+    arm_a_events = create_mock_events_for_arm("arm_a", 3)
+    arm_b_events = create_mock_events_for_arm("arm_b", 3)
+    # arm_a survives its survival check; arm_b does not -> survival delta 1.0
+    for event in arm_b_events:
+        if (
+            event.event_type == "optimization_step"
+            and event.step
+            and event.step.test_outcome.survival_check
+        ):
+            event.step.test_outcome.survived = False
+
+    analyzer_a = EventAnalyzer(arm_a_events)
+    analyzer_b = EventAnalyzer(arm_b_events)
+    result = analyzer_a.compare_cross_arm_events(
+        {"arm_a": analyzer_a, "arm_b": analyzer_b}
+    )
+    lines = format_arm_comparison_markdown(result).split("\n")
+    row = lines[2]
+    assert row.startswith("| arm_a_vs_arm_b |")
+    assert row.endswith("⚠ |")
+    assert "1.000" in row  # survival_pass_rate_delta
 
 
 if __name__ == "__main__":
