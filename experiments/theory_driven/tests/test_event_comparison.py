@@ -347,7 +347,7 @@ def test_markdown_threshold_is_keyword_only():
     """highlight_threshold cannot be passed positionally."""
     comparison = {"arms": {}, "comparisons": {}}
     with pytest.raises(TypeError):
-        format_arm_comparison_markdown(comparison, 0.5)
+        format_arm_comparison_markdown(comparison, 0.5)  # type: ignore[call-arg]
 
 
 def test_markdown_negative_threshold_raises():
