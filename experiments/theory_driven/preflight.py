@@ -33,7 +33,7 @@ class PreFlightGate:
     def _compute_planned_calls(self, stage: StageConfig, config: ExperimentConfig) -> dict[str, Any]:
         """Report shared caps/ranges, not invented exact adaptive role counts.
 
-        Hotpot has one answer LM call per example; retrieval is local BM25.
+        Each task has one task-LM call per example.
         GEPA's adaptive optimization allocation cannot be known before execution.
         Test evaluation is a separate allocation and is included in actual totals.
         """
@@ -84,9 +84,10 @@ class PreFlightGate:
                     "Canary calls run before the arm loop; transient retries add provider attempts.",
         }
 
-    def run_dry_run(self, stage_id: int, config: ExperimentConfig | None = None):
+    def run_dry_run(self, stage_id: int, config: ExperimentConfig | None = None,
+                    stage: StageConfig | None = None):
         config = config or ExperimentConfig()
-        stage = config.get_stage_config(stage_id)
+        stage = stage if stage is not None else config.get_stage_config(stage_id)
         plan = self._compute_planned_calls(stage, config)
         print(f"Stage {stage_id}: {stage.models}, {stage.benchmarks}, arms {stage.arms}")
         print("Planned calls per role (adaptive ranges):")

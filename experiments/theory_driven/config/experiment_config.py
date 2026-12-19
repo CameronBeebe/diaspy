@@ -215,6 +215,7 @@ class ExperimentConfig:
     # Benchmarks
     benchmarks: List[BenchmarkConfig] = field(default_factory=lambda: [
         BenchmarkConfig(name="hotpotqa", test_size=50),
+        BenchmarkConfig(name="banking77", test_size=50),
         BenchmarkConfig(name="hover", extra_kwargs={"retrieval": "bm25s"}),
         BenchmarkConfig(name="pupa"),
     ])

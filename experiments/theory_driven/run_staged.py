@@ -30,6 +30,8 @@ def run_stage0(config: ExperimentConfig, *, harness: ExperimentHarness | None = 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True, type=int, choices=[0])
+    parser.add_argument("--benchmark", choices=["hotpotqa", "banking77"], default="hotpotqa",
+                        help="Benchmark to run in stage 0 (default: hotpotqa)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path, help="Resume completed matching arms from this results directory")
     parser.add_argument("--results-dir", type=Path, help="Override results output directory")
@@ -46,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-cost must be > 0")
     config = ExperimentConfig()
     stage_config = config.get_stage_config(args.stage)
+    stage_config.benchmarks = [args.benchmark]
     if args.seeds is not None:
         stage_config.n_seeds = args.seeds
     if args.test_size is not None:
@@ -71,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         config.results_dir = str(args.resume)
     gate = PreFlightGate(Path(__file__).parent)
     if args.dry_run:
-        gate.run_dry_run(args.stage, config)
+        gate.run_dry_run(args.stage, config, stage=stage_config)
         return 0
     if not args.confirm:
         parser.error("Model execution requires --confirm; use --dry-run for offline planning")
