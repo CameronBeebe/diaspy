@@ -20,6 +20,7 @@ Jupyter:
 
 CLI:
     python -m experiments.theory_driven.analysis.inspect_run RUN_DIR [--json] [--section NAME]
+    python -m experiments.theory_driven.analysis.inspect_run RUN_DIR [--arm ARM]... [--status-code CODE]... --jsonl
 """
 
 from __future__ import annotations
@@ -138,6 +139,44 @@ def load_run(run_dir: str | Path) -> dict[str, Any]:
         "ledger": ledger,
         "warnings": warnings,
     }
+
+
+def apply_filters(data: dict[str, Any], arms: Any = None, status_codes: Any = None) -> dict[str, Any]:
+    """Restrict a loaded run to the given arms and/or LM status codes.
+
+    Read-only over the run directory: only the in-memory row lists are filtered.
+    ``arms`` is a collection of arm names (repeatable ``--arm``); a row whose arm
+    is missing or outside the collection is dropped when any arm filter is given.
+    ``status_codes`` is a collection of int HTTP status codes (repeatable
+    ``--status-code``); only lm_calls rows whose normalized status code is one of
+    them survive, and rows without a status code are dropped when the filter is
+    given. Canaries and the generic ledger are not arm-scoped and stay unfiltered.
+    """
+    arms_set = {str(a) for a in arms} if arms is not None else None
+    codes_set = {int(c) for c in status_codes} if status_codes is not None else None
+    if arms_set is None and codes_set is None:
+        return data
+
+    def keep_arm(row: dict[str, Any], *, drop_missing: bool) -> bool:
+        if arms_set is None:
+            return True
+        for key in ("_arm", "arm", "arm_name"):
+            value = row.get(key)
+            if value is not None:
+                return value in arms_set
+        return not drop_missing
+
+    filtered = dict(data)
+    filtered["results"] = [r for r in data["results"] if arms_set is None or r.get("arm") in arms_set]
+    filtered["lm_calls"] = [
+        row for row in data["lm_calls"]
+        if keep_arm(row, drop_missing=True) and (codes_set is None or _status_code_key(row.get("status_code")) in codes_set)
+    ]
+    filtered["events"] = [e for e in data["events"] if keep_arm(e, drop_missing=True)]
+    filtered["canaries"] = [c for c in data["canaries"] if keep_arm(c, drop_missing=False)]
+    filtered["ledger"] = [row for row in data["ledger"] if keep_arm(row, drop_missing=False)]
+    filtered["warnings"] = list(data["warnings"])
+    return filtered
 
 
 # --------------------------------------------------------------------------- cost
@@ -440,10 +479,15 @@ def _fmt(value: Any) -> str:
 
 # --------------------------------------------------------------------------- top level
 
-def inspect_run(run_dir: str | Path) -> dict[str, Any]:
-    """Structured, JSON-compatible-ish report (Decimal for exact costs)."""
-    data = load_run(run_dir)
-    arms = arm_breakdown(data)
+def inspect_run(run_dir: str | Path, arms: Any = None, status_codes: Any = None) -> dict[str, Any]:
+    """Structured, JSON-compatible-ish report (Decimal for exact costs).
+
+    ``arms`` / ``status_codes`` optionally restrict the report to the named arms
+    and/or lm_calls rows carrying one of the given int status codes (repeatable
+    CLI filters). The run directory itself is never written.
+    """
+    data = apply_filters(load_run(run_dir), arms, status_codes)
+    arms_rows = arm_breakdown(data)
     report = {
         "root": data["root"],
         "overview": {
@@ -455,7 +499,7 @@ def inspect_run(run_dir: str | Path) -> dict[str, Any]:
             "warnings": list(data["warnings"]),
         },
         "cost": cost_summary(data),
-        "arms": arms,
+        "arms": arms_rows,
         "failures": failure_slices(data),
         "runs": summary_table(
             [{**r, "test_mean": r.get("test_mean")} for r in data["results"]],
@@ -520,21 +564,39 @@ def _render_text(report: dict[str, Any], section: str) -> str:
     return "\n".join(out)
 
 
+def arm_jsonl_lines(report: dict[str, Any]) -> list[str]:
+    """One compact JSON summary line per arm; Decimal costs stay exact strings."""
+    lines = []
+    for row in report["arms"]:
+        payload = _jsonable(row)
+        lines.append(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only offline inspector for run directories.")
     parser.add_argument("run_dir", help="results directory containing run JSON, lm_calls/, epistemic_events/")
+    parser.add_argument("--arm", action="append", default=None, metavar="ARM",
+                        help="keep only this arm (repeatable)")
+    parser.add_argument("--status-code", action="append", default=None, metavar="CODE", type=int,
+                        help="keep only lm_calls rows with this int status code (repeatable)")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="emit the structured report as JSON")
     output.add_argument("--csv", action="store_true", help="write the per-arm table as CSV to stdout")
+    output.add_argument("--jsonl", action="store_true",
+                        help="emit one compact JSON summary line per arm")
     parser.add_argument("--section", choices=(*SECTIONS, "all"), default="all")
     args = parser.parse_args(argv)
     try:
-        report = inspect_run(args.run_dir)
+        report = inspect_run(args.run_dir, arms=args.arm, status_codes=args.status_code)
     except NotADirectoryError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.csv:
         write_arms_csv(report["arms"])
+    elif args.jsonl:
+        for line in arm_jsonl_lines(report):
+            print(line)
     elif args.json:
         payload = report if args.section == "all" else {"root": report["root"], args.section: report[args.section]}
         print(json.dumps(_jsonable(payload), indent=2, sort_keys=True))
