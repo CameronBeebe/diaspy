@@ -186,92 +186,46 @@ def _compute_statistical_significance(
     Compute statistical significance comparing an arm to baseline A using
     paired bootstrap CI.
 
-    Handles both:
-      1. Per-item level test_scores (paired by seed+item_index)
-      2. Seed-level fallback (paired by seed mean when no item_index exists)
-
-    Returns a stat row ready for inclusion in the arm's output row.
+    Pairs per-item ``test_scores`` element-by-element for every matching seed
+    when both runs record ``test_scores`` of equal length; falls back to
+    seed-level ``test_mean`` differences otherwise.
     """
-    # Collect differences: arm_score - baseline_score
     all_differences: list[float] = []
 
-    # Group rows by seed
-    baseline_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    arm_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
-
+    baseline_by_seed: dict[int, dict[str, Any]] = {}
     for row in baseline_rows:
         seed = row.get("seed")
         if seed is not None:
-            baseline_groups[seed].append(row)
+            baseline_by_seed[int(seed)] = row
 
+    arm_by_seed: dict[int, dict[str, Any]] = {}
     for row in arm_rows:
         seed = row.get("seed")
         if seed is not None:
-            arm_groups[seed].append(row)
+            arm_by_seed[int(seed)] = row
 
-    # Match seeds that exist in both baseline and arm
-    common_seeds = set(baseline_groups.keys()) & set(arm_groups.keys())
-
-    for seed in common_seeds:
-        base_rows = baseline_groups[seed]
-        arm_rows_for_seed = arm_groups[seed]
-
-        # Check for item-level structure
-        has_item_index = any(r.get("item_index") is not None for r in arm_rows_for_seed)
-
-        if has_item_index:
-            # Attempt to collect per-item pairs
-            arm_items: dict[int, list[tuple[str, float]]] = defaultdict(list)
-            for row in arm_rows_for_seed:
-                item_idx = row.get("item_index")
-                if item_idx is not None:
-                    arm = row.get("arm")
-                    score = _finite(row.get("test_mean"))
-                    if arm is not None and score is not None:
-                        arm_items[item_idx].append((arm, score))
-
-            # Find matching baseline scores for each item
-            baseline_by_item: dict[int, float] = {}
-            for br in base_rows:
-                br_item_idx = br.get("item_index")
-                if br_item_idx is not None:
-                    bs = _finite(br.get("test_mean"))
-                    if bs is not None:
-                        baseline_by_item[br_item_idx] = bs
-
-            # Collect differences for items where both arms have data
-            for item_idx, entries in arm_items.items():
-                if item_idx not in baseline_by_item:
-                    continue
-                baseline_score = baseline_by_item[item_idx]
-                for entry in entries:
-                    arm_name, arm_score = entry
-                    if arm_name == "B@majority" and arm_score is not None:
-                        all_differences.append(arm_score - baseline_score)
+    for seed in sorted(set(baseline_by_seed) & set(arm_by_seed)):
+        base_row = baseline_by_seed[seed]
+        arm_row = arm_by_seed[seed]
+        base_scores = base_row.get("test_scores")
+        arm_scores = arm_row.get("test_scores")
+        if (
+            isinstance(base_scores, list)
+            and isinstance(arm_scores, list)
+            and len(base_scores) > 0
+            and len(base_scores) == len(arm_scores)
+        ):
+            for a_val, b_val in zip(arm_scores, base_scores):
+                a_f = _finite(a_val)
+                b_f = _finite(b_val)
+                if a_f is not None and b_f is not None:
+                    all_differences.append(a_f - b_f)
         else:
-            # Fallback: compute seed-level mean difference
-            baseline_means: dict[str, float] = {}
-            arm_means: dict[str, float] = {}
+            base_mean = _finite(base_row.get("test_mean"))
+            arm_mean = _finite(arm_row.get("test_mean"))
+            if base_mean is not None and arm_mean is not None:
+                all_differences.append(arm_mean - base_mean)
 
-            for br in base_rows:
-                arm = br.get("arm")
-                score = _finite(br.get("test_mean"))
-                if arm is not None and score is not None:
-                    baseline_means[arm] = score
-
-            for ar in arm_rows_for_seed:
-                arm = ar.get("arm")
-                score = _finite(ar.get("test_mean"))
-                if arm is not None and score is not None:
-                    arm_means[arm] = score
-
-            base_mean = baseline_means.get(BASELINE_ARM)
-            alt_mean = arm_means.get("B@majority")
-
-            if base_mean is not None and alt_mean is not None:
-                all_differences.append(alt_mean - base_mean)
-
-    # Return bootstrap CI stats
     return _paired_bootstrap_ci(all_differences, n_bootstrap=bootstrap_n, seed=bootstrap_seed)
 
 
