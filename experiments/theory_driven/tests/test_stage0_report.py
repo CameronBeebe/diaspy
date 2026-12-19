@@ -1,4 +1,4 @@
-"""Offline tests for the Stage-0 comparison report (no sockets, no writes to disk)."""
+"""Offline tests for the Stage-0 comparison report (no sockets; report is read-only)."""
 
 import hashlib
 import json
@@ -18,6 +18,7 @@ def _result_row(arm, seed, test_mean: float | None = 0.5, status="success",
     return {
         "benchmark": "hotpotqa", "arm": arm, "budget": 100, "seed": seed,
         "status": status, "message": "", "test_mean": test_mean,
+        "config_hash": f"fixture-{arm}-{seed}", "test_size": 50,
         "budget_stats": {"total_cost": cost, "optimization_calls": opt,
                          "optimization_overshoot": over},
         "artifacts": {},
@@ -59,9 +60,9 @@ def _write_events(root, arm, events, raw_lines=()):
 def _build_run(root):
     root.mkdir(parents=True, exist_ok=True)
     _write_result(root, "hotpotqa_A_b100_s0_t.json",
-                  _result_row("A", 0, 0.5, opt=10, over=1, cost=0.1))
+                  _result_row("A", 0, 0.55, opt=10, over=1, cost=0.1))
     _write_result(root, "hotpotqa_A_b100_s1_t.json",
-                  _result_row("A", 1, 0.6, opt=12, over=0, cost=0.2))
+                  _result_row("A", 1, 0.6, status="error", opt=12, over=0, cost=0.2))
     _write_result(root, "hotpotqa_B@half_no_regress_b100_s0_t.json",
                   _result_row("B@half_no_regress", 0, 0.55, opt=15, over=2, cost=0.3))
     _write_result(root, "hotpotqa_M@half_no_regress_b100_s0_t.json",
@@ -105,7 +106,7 @@ def test_metric_math_and_deltas(tmp_path):
     assert [row["arm"] for row in report["arms"]] == [
         "A", "B@half_no_regress", "M@half_no_regress", "B@majority"]
     a = arms["A"]
-    assert a["runs"] == 2 and a["scored_runs"] == 2
+    assert a["runs"] == 2 and a["scored_runs"] == 1
     assert a["test_mean"] == pytest.approx(0.55)
     assert a["optimization_calls"] == 22 and a["overshoot_calls"] == 1
     bm = arms["B@majority"]
@@ -122,6 +123,7 @@ def test_cost_is_exact_decimal_sum(tmp_path):
     report = stage0_report(_build_run(tmp_path / "run"))
     arms = _by_arm(report)
     assert arms["A"]["cost"] == Decimal("0.3")
+    assert arms["A"]["comparison_cost"] == Decimal("0.1")
     assert arms["B@majority"]["cost"] == Decimal("0.4")
     assert arms["B@majority"]["cost_missing"] == 0
 
@@ -162,9 +164,10 @@ def test_no_beat_when_nothing_beats_baseline(tmp_path):
     root = tmp_path / "run"
     root.mkdir(parents=True)
     _write_result(root, "hotpotqa_A_b100_s0_t.json", _result_row("A", 0, 0.5))
-    _write_result(root, "hotpotqa_B@majority_b100_s0_t.json",
-                  _result_row("B@majority", 0, 0.4))
+    for arm in ("B@majority", "B@half_no_regress", "M@half_no_regress"):
+        _write_result(root, f"hotpotqa_{arm}_b100_s0_t.json", _result_row(arm, 0, 0.4))
     report = stage0_report(root)
+    assert report["beat_baseline"]["status"] == "matched_single_seed"
     assert report["beat_baseline"]["any"] is False
     assert report["beat_baseline"]["arms"] == []
 
@@ -179,7 +182,7 @@ def test_cost_efficiency_guards(tmp_path):
     arms = _by_arm(report)
     assert arms["A"]["cost_efficiency"] is None      # zero cost
     assert arms["B@majority"]["cost_efficiency"] is None  # unscored
-    assert report["beat_baseline"]["any"] is False
+    assert report["beat_baseline"]["any"] is None
 
 
 def test_missing_baseline_arm_gives_none_deltas_without_crash(tmp_path):
@@ -191,7 +194,7 @@ def test_missing_baseline_arm_gives_none_deltas_without_crash(tmp_path):
     arms = _by_arm(report)
     assert arms["B@majority"]["f1_delta_vs_A"] is None
     assert report["baseline_arm"] == "A"
-    assert report["beat_baseline"]["any"] is False
+    assert report["beat_baseline"]["any"] is None
 
 
 def test_single_seed_partial_directory_no_crash(tmp_path):
@@ -205,7 +208,7 @@ def test_single_seed_partial_directory_no_crash(tmp_path):
     assert a["runs"] == 1 and a["test_mean"] == pytest.approx(0.5)
     assert a["survival_pass_rate"] is None and a["progressive_ratio"] is None
     text = render_text(report)
-    assert "no arm beat" in text
+    assert "comparison not evaluated" in text
 
 
 def test_malformed_event_row_warns_without_crash(tmp_path):
@@ -220,7 +223,7 @@ def test_empty_run_directory(tmp_path):
     root.mkdir()
     report = stage0_report(root)
     assert report["arms"] == []
-    assert report["beat_baseline"]["any"] is False
+    assert report["beat_baseline"]["any"] is None
     assert main([str(root)]) == 0
     assert main([str(root), "--json"]) == 0
     assert main([str(root), "--markdown"]) == 0
@@ -267,3 +270,52 @@ def test_cli_json_is_strictly_read_only_and_exits_zero(tmp_path, capsys):
     assert main([str(root), "--json"]) == 0
     json.loads(capsys.readouterr().out)
     assert _digests(root) == before
+
+
+def _selected_fixture(root):
+    root.mkdir()
+    for arm, score in (("A", 0.60), ("B@half_no_regress", 0.52),
+                       ("M@half_no_regress", 0.56), ("B@majority", 0.58)):
+        _write_result(root, f"{arm}-selected.json", _result_row(arm, 0, score, cost=0.03))
+
+
+def test_archived_success_cannot_reverse_comparison(tmp_path, capsys):
+    root = tmp_path / "run"
+    _selected_fixture(root)
+    assert _by_arm(stage0_report(root))["B@half_no_regress"]["f1_delta_vs_A"] == pytest.approx(-0.08)
+    archived = _result_row("B@half_no_regress", 0, 0.92, cost=0.02)
+    archived["config_hash"] = "previous-configuration"
+    _write_result(root, "B-archived.json", archived)
+
+    report = stage0_report(root)
+    b = _by_arm(report)["B@half_no_regress"]
+    assert b["test_mean"] == pytest.approx(0.72)  # archive observation, not a comparison
+    assert b["cost"] == Decimal("0.05")
+    assert b["f1_delta_vs_A"] is None
+    assert all(row["cost_efficiency"] is None for row in report["arms"])
+    assert report["beat_baseline"] == {"status": "not_evaluated", "any": None, "arms": []}
+    assert "comparison not evaluated" in render_text(report).lower()
+    assert "comparison not evaluated" in render_markdown(report).lower()
+    assert main([str(root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["beat_baseline"]["any"] is None
+
+
+@pytest.mark.parametrize("field,value", [("seed", 1), ("budget", 101), ("test_size", 49),
+                                         ("benchmark", "unmatched"), ("config_hash", "")])
+def test_unmatched_dimensions_do_not_produce_winner(tmp_path, field, value):
+    root = tmp_path / "run"
+    _selected_fixture(root)
+    _write_result(root, "B@majority-selected.json", {**_result_row("B@majority", 0, 0.99), field: value})
+    report = stage0_report(root)
+    assert report["beat_baseline"]["status"] == "not_evaluated"
+    assert all(row["f1_delta_vs_A"] is None for row in report["arms"])
+
+
+def test_missing_expected_arm_suppresses_winner(tmp_path):
+    root = tmp_path / "run"
+    _selected_fixture(root)
+    (root / "M@half_no_regress-selected.json").unlink()
+    _write_result(root, "B@majority-selected.json", _result_row("B@majority", 0, 0.99))
+    report = stage0_report(root)
+    assert report["beat_baseline"]["status"] == "not_evaluated"
+    assert any("M@half_no_regress" in warning for warning in report["warnings"])
