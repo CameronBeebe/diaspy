@@ -385,7 +385,7 @@ class ExperimentConfig:
             models = [
                 self.model_config.task_model,  # Default: qwen/qwen-3-8b
                 "openai/gpt-4o-mini",  # Documented alternative from spec
-                "anthropic/claude-3-haiku-20240307",  # Another cheap option
+                "openai/gpt-5.4-nano",  # Cheap OpenRouter alternative
             ]
             # Cross-model: Qwen3.5-9B (default), GPT-4.1-mini, Grok-4.3
             models = [
