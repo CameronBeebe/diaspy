@@ -32,10 +32,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", required=True, type=int, choices=[0])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path, help="Resume completed matching arms from this results directory")
+    parser.add_argument("--results-dir", type=Path, help="Override results output directory")
+    parser.add_argument("--seeds", type=int, help="Override number of random seeds (must be >= 1)")
+    parser.add_argument("--test-size", type=int, help="Override held-out test set size (must be >= 1)")
+    parser.add_argument("--max-cost", type=float, help="Override hard USD cost cap for this stage")
     parser.add_argument("--confirm", action="store_true", help="Explicitly allow model/network execution")
     args = parser.parse_args(argv)
+    if args.seeds is not None and args.seeds < 1:
+        parser.error("--seeds must be >= 1")
+    if args.test_size is not None and args.test_size < 1:
+        parser.error("--test-size must be >= 1")
+    if args.max_cost is not None and args.max_cost <= 0:
+        parser.error("--max-cost must be > 0")
     config = ExperimentConfig()
     stage_config = config.get_stage_config(args.stage)
+    if args.seeds is not None:
+        stage_config.n_seeds = args.seeds
+    if args.test_size is not None:
+        stage_config.test_size = args.test_size
+        config.test_size = args.test_size
+    if args.max_cost is not None:
+        stage_config.max_cost_dollars = args.max_cost
     
     # Provider fallback: env var > stage config > model config default
     env_allow_fallbacks = os.getenv("OPENROUTER_ALLOW_FALLBACKS")
@@ -48,7 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     # else: use model config default (None or False)
     
     config.model_config.provider_order = [p.strip() for p in os.getenv("OPENROUTER_PROVIDER_ORDER", "").split(",") if p.strip()]
-    if args.resume is not None:
+    if args.results_dir is not None:
+        config.results_dir = str(args.results_dir)
+    elif args.resume is not None:
         config.results_dir = str(args.resume)
     gate = PreFlightGate(Path(__file__).parent)
     if args.dry_run:
@@ -59,7 +78,11 @@ def main(argv: list[str] | None = None) -> int:
     if not gate.run_all_checks(args.stage):
         return 1
     try:
-        results = run_stage0(config, resume_dir=args.resume) if args.resume else run_stage0(config)
+        results = (
+            run_stage0(config, stage=stage_config, resume_dir=args.resume)
+            if args.resume
+            else run_stage0(config, stage=stage_config)
+        )
     except Exception as error:
         print(ProviderRuntime().sanitize(f"Stage 0 failed: {type(error).__name__}: {error}"))
         return 1
