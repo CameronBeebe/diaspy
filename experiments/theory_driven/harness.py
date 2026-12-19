@@ -157,7 +157,7 @@ class ExperimentHarness:
             if any(lm.history for lm in self.lms.values()):
                 raise ValueError("Each run requires fresh LM histories")
             cost_cap = float("inf") if max_cost is None else max_cost
-            self.lms = {role: runtime.wrap(lm, role) for role, lm in self.lms.items()}
+            self.lms = {role: runtime.wrap(lm, role, strict_schema=role == "defender") for role, lm in self.lms.items()}
             tracker = GuardedBudget(runtime, budget, cost_cap, *self.lms.values(), roles=self.lms)
             benchmark = self.create_benchmark(benchmark_name)
             ok, message = benchmark.setup()

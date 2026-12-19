@@ -23,10 +23,50 @@ import time
 from typing import Any
 
 import dspy
+import litellm
 
 
 class ProviderFailure(RuntimeError):
     """A latched provider failure; safe for the harness to persist."""
+
+
+class CapabilityError(RuntimeError):
+    """A required provider capability is not available; never silently downgraded."""
+
+
+# Strict-schema models whose structured-output support LiteLLM's bundled offline
+# catalog (LITELLM_LOCAL_MODEL_COST_MAP=True) omits. Each entry is registered
+# locally with LiteLLM at import: no network lookup, no catalog refresh.
+DECLARED_RESPONSE_SCHEMA_MODELS = {
+    "openrouter/qwen/qwen3.5-9b": {
+        "litellm_provider": "openrouter",
+        "mode": "chat",
+        "supports_response_schema": True,
+    },
+}
+
+
+def register_declared_capabilities() -> None:
+    """Idempotently register declared models so DSPy's capability check sees them."""
+    for model, info in DECLARED_RESPONSE_SCHEMA_MODELS.items():
+        litellm.register_model({model: dict(info)})
+
+
+register_declared_capabilities()
+
+
+def require_response_schema(lm: Any) -> None:
+    """Fail fast unless ``lm`` reports structured-output support.
+
+    Without this, ``JSONAdapter`` silently downgrades ``json_schema`` to
+    ``json_object`` for models the catalog does not know.
+    """
+    if isinstance(lm, dspy.utils.DummyLM):
+        return
+    if not lm.supports_response_schema:
+        raise CapabilityError(
+            f"{lm.model} does not report response_schema support; strict schema is required"
+        )
 
 
 def provider_status(error: Exception) -> int | None:
@@ -203,7 +243,10 @@ class ProviderRuntime:
         if self.failure is not None:
             raise ProviderFailure(str(self.failure)) from None
 
-    def wrap(self, lm: Any, role: str) -> "GuardedLM":
+    def wrap(self, lm: Any, role: str, *, strict_schema: bool = False) -> "GuardedLM":
+        if strict_schema:
+            # Fail fast at wiring time, before any call can run without schema enforcement.
+            require_response_schema(lm)
         lm.num_retries = 0
         for key in ("num_retries", "max_retries", "retry_strategy"):
             lm.kwargs.pop(key, None)

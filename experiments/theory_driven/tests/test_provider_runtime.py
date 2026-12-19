@@ -506,3 +506,81 @@ def test_full_prompt_log_false_does_not_include_full_prompt():
     lm(long_prompt)
     assert len(runtime.attempts[-1]["prompt"]) == 20
     assert "full_prompt" not in runtime.attempts[-1]
+
+
+DEFENDER_MODEL = "openrouter/qwen/qwen3.5-9b"
+
+
+def _defender_lm():
+    return dspy.LM(DEFENDER_MODEL, engine="litellm", api_key="offline-fixture-not-a-key",
+                   temperature=0, max_tokens=64, n=1, seed=0, timeout=30, cache=False, num_retries=0)
+
+
+def test_declared_defender_registration_is_visible_to_dspy_capability_check():
+    module = runtime_module()
+    module.register_declared_capabilities()
+    lm = _defender_lm()
+    assert lm.supports_response_schema is True
+    assert "response_format" in lm.supported_params
+
+
+@pytest.mark.parametrize("wrapper", ["bare", "guarded", "copy", "deepcopy"])
+def test_wrapped_defender_sends_json_schema_response_format(monkeypatch, wrapper):
+    import copy
+    import json
+    import httpx
+
+    requests = []
+
+    def send(client, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(200, request=request, json={
+            "id": "offline-defender", "object": "chat.completion", "created": 0,
+            "model": "qwen/qwen3.5-9b",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"x": "ok"}'},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    module = runtime_module()
+    raw = _defender_lm()
+    lm = raw
+    if wrapper != "bare":
+        runtime = module.ProviderRuntime(max_retries=0)
+        lm = runtime.wrap(raw, "defender", strict_schema=True)
+        if wrapper == "copy":
+            lm = lm.copy(num_retries=99)
+        elif wrapper == "deepcopy":
+            lm = copy.deepcopy(lm)
+    assert lm.supports_response_schema is True
+
+    class Probe(dspy.Signature):
+        question: str = dspy.InputField()
+        x: str = dspy.OutputField()
+
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter()):
+        assert dspy.Predict(Probe)(question="hi").x == "ok"
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["strict"] is True
+
+
+def test_missing_response_schema_capability_fails_fast_when_strict_required():
+    module = runtime_module()
+    engine = ScriptedEngine([])
+    raw = dspy.LM("openai/offline", engine=engine, cache=False)
+    runtime = module.ProviderRuntime()
+    with pytest.raises(module.CapabilityError, match="strict schema is required"):
+        runtime.wrap(raw, "defender", strict_schema=True)
+    assert engine.calls == 0
+    assert raw.history == [] and runtime.attempts == []
+
+
+def test_non_strict_wrap_does_not_require_schema_capability():
+    module = runtime_module()
+    raw = dspy.LM("openai/offline", engine=ScriptedEngine([]), cache=False)
+    lm = module.ProviderRuntime().wrap(raw, "task")
+    assert lm.supports_response_schema is False
+
