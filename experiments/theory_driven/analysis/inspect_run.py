@@ -275,6 +275,42 @@ def arm_breakdown(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 # --------------------------------------------------------------------------- failures
 
+def _status_code_key(value: Any) -> Any:
+    """Normalize an HTTP status code for grouping.
+
+    Missing codes group as ``None``; non-int codes (strings, floats, bools, ...)
+    are stringified so they never crash or collide with int codes.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return str(value)
+    return value
+
+
+def failure_by_status_code(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Count lm_calls rows by (status_code, retry_kind).
+
+    Every attempt row is counted, success or failure. Missing status codes
+    group under ``None`` and non-int codes are stringified safely. Missing
+    retry_kinds group under ``None``. Rows sort by status code then kind.
+    """
+    counter: Counter[tuple[Any, str | None]] = Counter()
+    for row in data["lm_calls"]:
+        code = _status_code_key(row.get("status_code"))
+        kind = row.get("retry_kind")
+        kind = str(kind) if kind is not None else None
+        counter[(code, kind)] += 1
+    items = sorted(
+        counter.items(),
+        key=lambda kv: (kv[0][0] is None, str(kv[0][0]), str(kv[0][1] or "")),
+    )
+    return [
+        {"status_code": code, "retry_kind": kind, "count": count}
+        for (code, kind), count in items
+    ]
+
+
 def failure_slices(data: dict[str, Any], top: int = 5) -> dict[str, Any]:
     """Status counts, provider-attempt error slices, and most common messages."""
     results = data["results"]
@@ -312,6 +348,7 @@ def failure_slices(data: dict[str, Any], top: int = 5) -> dict[str, Any]:
             {"role": role, "kind": kind, "status_code": code, "count": n}
             for (role, kind, code), n in sorted(by_error_kind.items())
         ],
+        "lm_calls_by_status_code": failure_by_status_code(data),
         "finalizations_not_success": [
             {"arm": e.get("_arm"), "run_id": e.get("_run_id"),
              "status": (e.get("metadata") or {}).get("status"),
@@ -475,6 +512,9 @@ def _render_text(report: dict[str, Any], section: str) -> str:
                    f"recovered={f['lm_calls_recovered_after_retry']}")
         out.append(format_table(f["lm_errors_by_role_kind_status"],
                                 ["role", "kind", "status_code", "count"]))
+        out.append("\\nlm calls by status code / retry kind:")
+        out.append(format_table(f["lm_calls_by_status_code"],
+                                ["status_code", "retry_kind", "count"]))
         for message, count in f["top_run_messages"]:
             out.append(f"  {count}x {message}")
     return "\n".join(out)

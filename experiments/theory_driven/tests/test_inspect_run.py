@@ -183,6 +183,50 @@ def test_failure_slices(tmp_path):
     assert failures["finalizations_not_success"][0]["message"] == "x"
 
 
+def test_failure_by_status_code_counts_codes_and_kinds(tmp_path):
+    report = ir.inspect_run(_build_run(tmp_path / "run"))
+    rows = report["failures"]["lm_calls_by_status_code"]
+    by_key = {(r["status_code"], r["retry_kind"]): r["count"] for r in rows}
+    # fixture: P rows 1-2 carry no code/kind, row3 429/rate_limit, row4 400/no kind,
+    # M critic row carries no code/kind
+    assert by_key == {(None, None): 3, (429, "rate_limit"): 1, (400, None): 1}
+    assert rows == sorted(rows, key=lambda r: (r["status_code"] is None,
+                                               str(r["status_code"]), str(r["retry_kind"] or "")))
+
+
+def test_failure_by_status_code_is_safe_on_missing_and_non_int_codes():
+    rows = ir.failure_by_status_code({"lm_calls": [
+        {"status_code": 500, "retry_kind": "transient"},
+        {"status_code": 500, "retry_kind": "transient"},
+        {"retry_kind": "rate_limit"},                      # missing code
+        {"status_code": "500"},                           # string code
+        {"status_code": 429.0},                           # float code
+        {"status_code": True},                            # bool code
+        {"status_code": 404},                             # missing retry_kind
+        {"status_code": None, "retry_kind": None},
+    ]})
+    by_key = {(r["status_code"], r["retry_kind"]): r["count"] for r in rows}
+    assert by_key == {(500, "transient"): 2, (None, "rate_limit"): 1,
+                      ("500", None): 1, ("429.0", None): 1, ("True", None): 1,
+                      (404, None): 1, (None, None): 1}
+    assert ir.failure_by_status_code({"lm_calls": []}) == []
+
+
+def test_failures_section_renders_status_code_breakdown(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--section", "failures"]) == 0
+    text = capsys.readouterr().out
+    assert "lm calls by status code / retry kind:" in text
+    assert "status_code" in text and "retry_kind" in text
+    assert "429" in text and "rate_limit" in text
+
+    assert ir.main([str(root), "--json", "--section", "failures"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    rows = payload["failures"]["lm_calls_by_status_code"]
+    by_key = {(r["status_code"], r["retry_kind"]): r["count"] for r in rows}
+    assert by_key == {(None, None): 3, (429, "rate_limit"): 1, (400, None): 1}
+
+
 def test_inspection_is_read_only(tmp_path):
     root = _build_run(tmp_path / "run")
     before = _digests(root)
