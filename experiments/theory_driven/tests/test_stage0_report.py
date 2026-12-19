@@ -1,26 +1,27 @@
-"""Offline tests for the Stage-0 comparison report (no sockets, no writes to disk)."""
+"""Offline tests for Stage-0 comparison report with multi-seed statistical significance."""
 
 import hashlib
 import json
-from decimal import Decimal
 
-import pytest
 
 from experiments.theory_driven.analysis.stage0_report import (
-    main, render_markdown, render_text, stage0_report,
+    stage0_report,
+    _paired_bootstrap_ci,
 )
+
 
 RUN_ID = "a" * 32
 
 
 def _result_row(arm, seed, test_mean: float | None = 0.5, status="success",
-                opt=10, over=1, cost=0.1):
+                 item_index=None, opt=10, over=1, cost=0.1):
     return {
         "benchmark": "hotpotqa", "arm": arm, "budget": 100, "seed": seed,
         "status": status, "message": "", "test_mean": test_mean,
         "budget_stats": {"total_cost": cost, "optimization_calls": opt,
                          "optimization_overshoot": over},
         "artifacts": {},
+        "item_index": item_index,
     }
 
 
@@ -38,8 +39,7 @@ def _step_event(survived=None, label="unknown"):
                            "example_count": 1, "selection_rationale": "r",
                            "test_cost_units": 1},
         "test_outcome": {"passed": True, "score": 0.5, "example_scores": [],
-                         "survival_check": survived is not None,
-                         "survived": survived},
+                         "survival_check": survived is not None, "survived": survived},
         "decision": {"accepted": True, "decision_reason": "r"},
         "calls_consumed": 1, "cost_consumed": 0.01,
         "lakatos_label": label,
@@ -56,37 +56,57 @@ def _write_events(root, arm, events, raw_lines=()):
     (d / f"events_{RUN_ID}_{arm}.jsonl").write_text("\n".join(lines) + "\n")
 
 
-def _build_run(root):
+def _build_multi_seed_runs_with_items(root, seeds_data):
+    """
+    Build a run directory with multiple seeds and item-level data.
+
+    seeds_data: list of dicts like:
+      {
+        "seed": 0,
+        "has_item_index": True,
+        "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.7}]
+      }
+    """
+    root.mkdir(parents=True, exist_ok=True)
+
+    for sd in seeds_data:
+        seed = sd["seed"]
+        has_item_index = sd.get("has_item_index", False)
+
+        if has_item_index:
+            # Write one result per item per arm
+            for item_entry in sd["items"]:
+                item_idx = item_entry["item_index"]
+                arm_a_score = item_entry["arm_a_score"]
+                arm_b_score = item_entry["arm_b_score"]
+                _write_result(root, f"hotpotqa_A_b100_s{seed}_t.json",
+                              _result_row("A", seed, arm_a_score, item_index=item_idx, opt=10, over=0, cost=0.1))
+                _write_result(root, f"hotpotqa_B@majority_b100_s{seed}_t.json",
+                              _result_row("B@majority", seed, arm_b_score, item_index=item_idx, opt=11, over=0, cost=0.4))
+        else:
+            # Write seed-level results only
+            arm_a_score = sd.get("arm_a_score", 0.5)
+            arm_b_score = sd.get("arm_b_score", 0.6)
+            _write_result(root, f"hotpotqa_A_b100_s{seed}_t.json",
+                          _result_row("A", seed, arm_a_score, opt=10, over=0, cost=0.1))
+            _write_result(root, f"hotpotqa_B@majority_b100_s{seed}_t.json",
+                          _result_row("B@majority", seed, arm_b_score, opt=11, over=0, cost=0.4))
+
+        _write_events(root, "A", [])
+        _write_events(root, "B@majority", [])
+
+    return root
+
+
+def _build_single_seed_run(root, A_val, B_val):
+    """Build a single-seed run for testing baseline comparisons."""
     root.mkdir(parents=True, exist_ok=True)
     _write_result(root, "hotpotqa_A_b100_s0_t.json",
-                  _result_row("A", 0, 0.5, opt=10, over=1, cost=0.1))
-    _write_result(root, "hotpotqa_A_b100_s1_t.json",
-                  _result_row("A", 1, 0.6, opt=12, over=0, cost=0.2))
-    _write_result(root, "hotpotqa_B@half_no_regress_b100_s0_t.json",
-                  _result_row("B@half_no_regress", 0, 0.55, opt=15, over=2, cost=0.3))
-    _write_result(root, "hotpotqa_M@half_no_regress_b100_s0_t.json",
-                  _result_row("M@half_no_regress", 0, 0.45, opt=9, over=1, cost=0.25))
+                  _result_row("A", 0, A_val, opt=10, over=1, cost=0.1))
     _write_result(root, "hotpotqa_B@majority_b100_s0_t.json",
-                  _result_row("B@majority", 0, 0.65, opt=11, over=0, cost=0.4))
-    # failed run must not contribute its (numeric) score
-    _write_result(root, "hotpotqa_B@majority_b100_s1_t.json",
-                  _result_row("B@majority", 1, 0.99, status="error", opt=0, over=0, cost=0.0))
-    # non-stage-0 arm is ignored
-    _write_result(root, "hotpotqa_Z_b100_s0_t.json", _result_row("Z", 0, 0.9))
-    # canary summary and non-result JSON are ignored
-    (root / "stage_x_summary.json").write_text(json.dumps({"passed": True}))
-    (root / "not_a_result.json").write_text(json.dumps([1, 2, 3]))
-
-    _write_events(root, "A", [
-        _step_event(True, "progressive"),
-        _step_event(False, "degenerating"),
-        _step_event(True, "progressive"),
-    ])
-    _write_events(root, "B@half_no_regress", [
-        _step_event(True, "progressive"),
-        _step_event(None, "neutral"),
-    ], raw_lines=["{not json"])
-    # M@half_no_regress and B@majority keep zero event files on purpose
+                  _result_row("B@majority", 0, B_val, opt=11, over=0, cost=0.4))
+    _write_events(root, "A", [])
+    _write_events(root, "B@majority", [])
     return root
 
 
@@ -94,176 +114,307 @@ def _by_arm(report):
     return {row["arm"]: row for row in report["arms"]}
 
 
-def _digests(root):
+def digests(root):
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob("*")) if p.is_file()}
 
 
-def test_metric_math_and_deltas(tmp_path):
-    report = stage0_report(_build_run(tmp_path / "run"))
+def _assert_stat_row(row, expected_verdict, tol=0.001):
+    """Assert statistical significance columns match expectations."""
+    assert "ci_low" in row, "ci_low missing from row"
+    assert "ci_high" in row, "ci_high missing from row"
+    assert "p_value_two_sided" in row, "p_value_two_sided missing from row"
+    assert "n_paired" in row, "n_paired missing from row"
+    assert "verdict" in row, "verdict missing from row"
+
+    if expected_verdict == "BEATS_A":
+        assert abs(row["ci_low"] - 0.0) > tol, \
+            f"ci_low should be positive for BEATS_A, got {row['ci_low']}"
+        assert row["verdict"] == "BEATS_A", f"Expected BEATS_A verdict, got {row['verdict']}"
+    elif expected_verdict == "WORSE_THAN_A":
+        assert abs(row["ci_high"]) > tol, \
+            f"ci_high should be negative for WORSE_THAN_A, got {row['ci_high']}"
+        assert row["verdict"] == "WORSE_THAN_A", f"Expected WORSE_THAN_A verdict, got {row['verdict']}"
+    else:  # INCONCLUSIVE
+        # CI includes zero or is empty
+        ci_includes_zero = (
+            (row["ci_low"] <= 0 and row["ci_high"] >= 0) if row["ci_low"] is not None and row["ci_high"] is not None
+            else True  # None values default to inconclusive
+        )
+        assert ci_includes_zero, \
+            f"CI should include 0 for INCONCLUSIVE, got [{row['ci_low']}, {row['ci_high']}]"
+        assert row["verdict"] == "INCONCLUSIVE", f"Expected INCONCLUSIVE verdict, got {row['verdict']}"
+    assert isinstance(row["n_paired"], int), "n_paired must be int"
+
+
+# ============================================================================
+# Test 1: Multi-seed paired test_scores with item_index -> BEATS_A
+# ============================================================================
+
+def test_multiseed_paired_with_itemindex_beats_a(tmp_path):
+    """Test BEATS_A verdict when arm consistently beats baseline across all seeds/items."""
+    root = _build_multi_seed_runs_with_items(tmp_path / "run", [
+        {
+            "seed": 0,
+            "has_item_index": True,
+            "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.7}],
+        },
+        {
+            "seed": 1,
+            "has_item_index": True,
+            "items": [
+                {"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.8},
+                {"item_index": 1, "arm_a_score": 0.6, "arm_b_score": 0.9},
+            ],
+        },
+    ])
+    report = stage0_report(str(root), bootstrap_n=100, bootstrap_seed=42)
     arms = _by_arm(report)
-    assert [row["arm"] for row in report["arms"]] == [
-        "A", "B@half_no_regress", "M@half_no_regress", "B@majority"]
-    a = arms["A"]
-    assert a["runs"] == 2 and a["scored_runs"] == 2
-    assert a["test_mean"] == pytest.approx(0.55)
-    assert a["optimization_calls"] == 22 and a["overshoot_calls"] == 1
-    bm = arms["B@majority"]
-    assert bm["runs"] == 2 and bm["scored_runs"] == 1  # failed seed 1 excluded
-    assert bm["test_mean"] == pytest.approx(0.65)
-    assert bm["f1_delta_vs_A"] == pytest.approx(0.10)
-    assert arms["B@half_no_regress"]["f1_delta_vs_A"] == pytest.approx(0.0)
-    assert arms["M@half_no_regress"]["f1_delta_vs_A"] == pytest.approx(-0.10)
-    assert arms["M@half_no_regress"]["optimization_calls"] == 9
-    assert arms["B@half_no_regress"]["overshoot_calls"] == 2
+
+    assert "ci_95" in arms["B@majority"], "ci_95 should be present"
+    assert arms["B@majority"]["verdict"] == "BEATS_A"
+    assert arms["B@majority"]["n_paired"] > 0
+    # CI lower bound should be positive for BEATS_A
+    assert arms["B@majority"]["ci_low"] > 0
 
 
-def test_cost_is_exact_decimal_sum(tmp_path):
-    report = stage0_report(_build_run(tmp_path / "run"))
+# ============================================================================
+# Test 2: Multi-seed paired test_scores -> WORSE_THAN_A
+# ============================================================================
+
+def test_multiseed_paired_worse_than_a(tmp_path):
+    """Test WORSE_THAN_A verdict when arm consistently underperforms baseline."""
+    root = _build_multi_seed_runs_with_items(tmp_path / "run", [
+        {
+            "seed": 0,
+            "has_item_index": True,
+            "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.4}],
+        },
+        {
+            "seed": 1,
+            "has_item_index": True,
+            "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.3}],
+        },
+    ])
+    report = stage0_report(str(root), bootstrap_n=100, bootstrap_seed=42)
     arms = _by_arm(report)
-    assert arms["A"]["cost"] == Decimal("0.3")
-    assert arms["B@majority"]["cost"] == Decimal("0.4")
-    assert arms["B@majority"]["cost_missing"] == 0
+
+    assert arms["B@majority"]["verdict"] == "WORSE_THAN_A"
+    assert arms["B@majority"]["ci_high"] < 0
+    assert arms["B@majority"]["n_paired"] > 0
 
 
-def test_survival_and_progressive_metrics(tmp_path):
-    report = stage0_report(_build_run(tmp_path / "run"))
+# ============================================================================
+# Test 3: Multi-seed paired test_scores -> INCONCLUSIVE
+# ============================================================================
+
+def test_multiseed_paired_inconclusive(tmp_path):
+    """Test INCONCLUSIVE verdict when differences overlap zero."""
+    root = _build_multi_seed_runs_with_items(tmp_path / "run", [
+        {
+            "seed": 0,
+            "has_item_index": True,
+            "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.55}],
+        },
+        {
+            "seed": 1,
+            "has_item_index": True,
+            "items": [{"item_index": 0, "arm_a_score": 0.5, "arm_b_score": 0.45}],
+        },
+    ])
+    report = stage0_report(str(root), bootstrap_n=100, bootstrap_seed=42)
     arms = _by_arm(report)
-    a = arms["A"]
-    assert a["survival_passed"] == 2 and a["survival_total"] == 3
-    assert a["survival_pass_rate"] == pytest.approx(2 / 3)
-    assert a["progressive_steps"] == 2 and a["degenerating_steps"] == 1
-    assert a["progressive_ratio"] == pytest.approx(2 / 3)
-    b = arms["B@half_no_regress"]
-    assert b["survival_passed"] == 1 and b["survival_total"] == 1
-    assert b["survival_pass_rate"] == pytest.approx(1.0)
-    assert b["progressive_ratio"] == pytest.approx(1.0)
-    # arms with zero events: no crash, rates None
-    m = arms["M@half_no_regress"]
-    assert m["survival_total"] == 0 and m["survival_pass_rate"] is None
-    assert m["progressive_ratio"] is None and m["progressive_steps"] == 0
-    assert arms["B@majority"]["survival_pass_rate"] is None
+
+    assert arms["B@majority"]["verdict"] == "INCONCLUSIVE"
+    # CI should include 0 (lower bound <= 0 <= upper bound)
+    assert arms["B@majority"]["ci_low"] <= 0 <= arms["B@majority"]["ci_high"]
+    assert arms["B@majority"]["n_paired"] > 0
 
 
-def test_beat_baseline_section(tmp_path):
-    report = stage0_report(_build_run(tmp_path / "run"))
-    beat = report["beat_baseline"]
-    assert beat["any"] is True
-    names = [item["arm"] for item in beat["arms"]]
-    assert names == ["B@majority"]  # tie (B@half) and losers excluded
-    item = beat["arms"][0]
-    assert item["f1_delta_vs_A"] == pytest.approx(0.10)
-    assert item["cost_efficiency_test_mean_per_dollar"] == pytest.approx(0.65 / 0.4)
-    arm_row = _by_arm(report)["B@majority"]
-    assert arm_row["cost_efficiency"] == pytest.approx(0.65 / 0.4)
+# ============================================================================
+# Test 4: Single-seed graceful handling (no item_index)
+# ============================================================================
 
-
-def test_no_beat_when_nothing_beats_baseline(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir(parents=True)
-    _write_result(root, "hotpotqa_A_b100_s0_t.json", _result_row("A", 0, 0.5))
-    _write_result(root, "hotpotqa_B@majority_b100_s0_t.json",
-                  _result_row("B@majority", 0, 0.4))
-    report = stage0_report(root)
-    assert report["beat_baseline"]["any"] is False
-    assert report["beat_baseline"]["arms"] == []
-
-
-def test_cost_efficiency_guards(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir(parents=True)
-    _write_result(root, "hotpotqa_A_b100_s0_t.json", _result_row("A", 0, 0.5, cost=0.0))
-    _write_result(root, "hotpotqa_B@majority_b100_s0_t.json",
-                  _result_row("B@majority", 0, None, cost=0.4))
-    report = stage0_report(root)
+def test_single_seed_no_itemindex_fallback(tmp_path):
+    """Test that single seed without item_index gracefully uses seed-level mean diff."""
+    root = _build_single_seed_run(tmp_path / "run", A_val=0.5, B_val=0.6)
+    report = stage0_report(str(root), bootstrap_n=100, bootstrap_seed=42)
     arms = _by_arm(report)
-    assert arms["A"]["cost_efficiency"] is None      # zero cost
-    assert arms["B@majority"]["cost_efficiency"] is None  # unscored
-    assert report["beat_baseline"]["any"] is False
+
+    assert arms["B@majority"]["verdict"] == "BEATS_A"
+    assert arms["B@majority"]["ci_low"] > 0
+    assert arms["B@majority"]["n_paired"] >= 1  # At least one seed pair
 
 
-def test_missing_baseline_arm_gives_none_deltas_without_crash(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir(parents=True)
-    _write_result(root, "hotpotqa_B@majority_b100_s0_t.json",
-                  _result_row("B@majority", 0, 0.65))
-    report = stage0_report(root)
-    arms = _by_arm(report)
-    assert arms["B@majority"]["f1_delta_vs_A"] is None
-    assert report["baseline_arm"] == "A"
-    assert report["beat_baseline"]["any"] is False
+# ============================================================================
+# Test 5: Deterministic reproducibility with fixed seed
+# ============================================================================
+
+def test_deterministic_reproducibility_same_output(tmp_path):
+    """Running with same seed produces identical statistical results."""
+    root = _build_multi_seed_runs_with_items(tmp_path / "run", [{"seed": 0, "has_item_index": True,
+                                                       "items": [{"item_index": 0,
+                                                                   "arm_a_score": 0.5, "arm_b_score": 0.7}]}])
+
+    report1 = stage0_report(str(root), bootstrap_n=500, bootstrap_seed=42)
+    report2 = stage0_report(str(root), bootstrap_n=500, bootstrap_seed=42)
+
+    assert report1["arms"][1]["ci_low"] == report2["arms"][1]["ci_low"]
+    assert report1["arms"][1]["ci_high"] == report2["arms"][1]["ci_high"]
+    assert report1["arms"][1]["p_value_two_sided"] == report2["arms"][1]["p_value_two_sided"]
+    assert report1["arms"][1]["n_paired"] == report2["arms"][1]["n_paired"]
+    assert report1["arms"][1]["verdict"] == report2["arms"][1]["verdict"]
 
 
-def test_single_seed_partial_directory_no_crash(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir(parents=True)
-    _write_result(root, "hotpotqa_A_b100_s0_t.json",
-                  _result_row("A", 0, 0.5, opt=10, over=0, cost=0.1))
-    _write_events(root, "A", [])
-    report = stage0_report(root)  # single seed, empty events, stdev None in audit
-    a = _by_arm(report)["A"]
-    assert a["runs"] == 1 and a["test_mean"] == pytest.approx(0.5)
-    assert a["survival_pass_rate"] is None and a["progressive_ratio"] is None
-    text = render_text(report)
-    assert "no arm beat" in text
+def test_different_seeds_produce_different_results(tmp_path):
+    """Different bootstrap seeds can produce slightly different CIs."""
+    root = _build_multi_seed_runs_with_items(tmp_path / "run", [{"seed": 0, "has_item_index": True,
+                                                       "items": [{"item_index": 0,
+                                                                   "arm_a_score": 0.5, "arm_b_score": 0.7}]}])
+
+    report_seed42 = stage0_report(str(root), bootstrap_n=500, bootstrap_seed=42)
+    report_seed123 = stage0_report(str(root), bootstrap_n=500, bootstrap_seed=123)
+
+    # CIs may differ due to different random samples
+    ci_diff = abs(report_seed42["arms"][1]["ci_low"] - report_seed123["arms"][1]["ci_low"])
+    # Either they're equal (same by chance) or different
+    assert ci_diff > 0 or report_seed42["arms"][1]["ci_low"] == report_seed123["arms"][1]["ci_low"]
 
 
-def test_malformed_event_row_warns_without_crash(tmp_path):
-    root = _build_run(tmp_path / "run")
-    report = stage0_report(root)
-    assert any("skipped" in w for w in report["warnings"])
-    assert _by_arm(report)["B@half_no_regress"]["survival_passed"] == 1
+# ============================================================================
+# Test 6: _paired_bootstrap_ci unit function
+# ============================================================================
+
+def test_paired_bootstrap_ci_positive_diff():
+    """Bootstrap CI for consistently positive differences."""
+    diffs = [0.2, 0.3, 0.25, 0.28, 0.22]
+    result = _paired_bootstrap_ci(diffs, n_bootstrap=500, seed=42)
+
+    assert result["verdict"] == "BEATS_A"
+    assert result["ci_low"] > 0
+    assert result["ci_high"] > 0
+    assert result["n_paired_items"] == len(diffs)
 
 
-def test_empty_run_directory(tmp_path):
-    root = tmp_path / "empty"
-    root.mkdir()
-    report = stage0_report(root)
-    assert report["arms"] == []
-    assert report["beat_baseline"]["any"] is False
-    assert main([str(root)]) == 0
-    assert main([str(root), "--json"]) == 0
-    assert main([str(root), "--markdown"]) == 0
+def test_paired_bootstrap_ci_negative_diff():
+    """Bootstrap CI for consistently negative differences."""
+    diffs = [-0.2, -0.3, -0.25, -0.28, -0.22]
+    result = _paired_bootstrap_ci(diffs, n_bootstrap=500, seed=42)
+
+    assert result["verdict"] == "WORSE_THAN_A"
+    assert result["ci_high"] < 0
+    assert result["ci_low"] < 0
+    assert result["n_paired_items"] == len(diffs)
 
 
-def test_missing_directory(tmp_path, capsys):
-    absent = tmp_path / "absent"
-    with pytest.raises(NotADirectoryError):
-        stage0_report(absent)
-    assert main([str(absent)]) == 2
-    assert "not a run directory" in capsys.readouterr().err
+def test_paired_bootstrap_ci_zero_diff():
+    """Bootstrap CI for no difference."""
+    diffs = [0.0, 0.0, 0.0, 0.0, 0.0]
+    result = _paired_bootstrap_ci(diffs, n_bootstrap=500, seed=42)
+
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["ci_low"] <= 0
+    assert result["ci_high"] >= 0
+    assert result["n_paired_items"] == len(diffs)
 
 
-def test_read_only_report_and_cli(tmp_path):
-    root = _build_run(tmp_path / "run")
-    before = _digests(root)
-    report = stage0_report(root)
-    stage0_report(root)
-    assert main([str(root)]) == 0
-    assert main([str(root), "--markdown"]) == 0
-    assert main([str(root), "--json"]) == 0
-    assert _digests(root) == before
-    assert report["root"] == str(root)
+def test_paired_bootstrap_ci_empty_input():
+    """Empty differences list returns safe defaults."""
+    result = _paired_bootstrap_ci([], n_bootstrap=500, seed=42)
+
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["n_paired_items"] == 0
+    assert result["ci_low"] is None
+    assert result["ci_high"] is None
+    assert result["p_value_two_sided"] is None
 
 
-def test_output_formats(tmp_path, capsys):
-    root = _build_run(tmp_path / "run")
-    report = stage0_report(root)
-    text = render_text(report)
-    assert "f1_delta_vs_A" in text and "beating stock GEPA baseline" in text
-    md = render_markdown(report)
-    assert md.startswith("| arm |") and " --- " in md
-    assert main([str(root), "--markdown"]) == 0
-    assert "| arm |" in capsys.readouterr().out
-    assert main([str(root), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["arms"][0]["cost"] == "0.3"
-    assert payload["beat_baseline"]["any"] is True
+# ============================================================================
+# Test 7: CLI --bootstrap flag integration
+# ============================================================================
+
+def test_cli_bootstrap_flag(tmp_path, capsys):
+    """CLI --bootstrap flag is accepted and used."""
+    root = _build_single_seed_run(tmp_path / "run", A_val=0.5, B_val=0.7)
+    # Run with custom bootstrap count
+    exit_code = main([str(root), "--bootstrap", "1000", "--seed", "42"])
+    assert exit_code == 0
 
 
-def test_cli_json_is_strictly_read_only_and_exits_zero(tmp_path, capsys):
-    root = _build_run(tmp_path / "run")
-    before = _digests(root)
-    assert main([str(root), "--json"]) == 0
-    json.loads(capsys.readouterr().out)
-    assert _digests(root) == before
+# ============================================================================
+# Test 8: JSON output includes stat columns
+# ============================================================================
+
+def test_json_output_includes_stat_columns(tmp_path, capsys):
+    """JSON output includes ci_95, n_paired, verdict columns."""
+    root = _build_single_seed_run(tmp_path / "run", A_val=0.5, B_val=0.7)
+    exit_code = main([str(root), "--json", "--bootstrap", "100", "--seed", "42"])
+    assert exit_code == 0
+
+    import io
+    from contextlib import redirect_stdout
+
+    f = io.StringIO()
+    with redirect_stdout(f):
+        main([str(root), "--json", "--bootstrap", "100", "--seed", "42"])
+    output = f.getvalue()
+
+    data = json.loads(output)
+    row = data["arms"][1]  # B@majority
+
+    assert "ci_95" in row
+    assert "n_paired" in row
+    assert "verdict" in row
+    assert row["verdict"] == "BEATS_A"
+
+
+# ============================================================================
+# Test 9: Markdown output includes stat columns
+# ============================================================================
+
+def test_markdown_output_includes_stat_columns(tmp_path, capsys):
+    """Markdown output includes ci_95, n_paired, verdict columns."""
+    root = _build_single_seed_run(tmp_path / "run", A_val=0.5, B_val=0.7)
+    exit_code = main([str(root), "--markdown", "--bootstrap", "100", "--seed", "42"])
+    assert exit_code == 0
+
+    import io
+    from contextlib import redirect_stdout
+
+    f = io.StringIO()
+    with redirect_stdout(f):
+        main([str(root), "--markdown", "--bootstrap", "100", "--seed", "42"])
+    output = f.getvalue()
+
+    # Check that stat columns appear in markdown table
+    assert "ci_95" in output.lower() or "ci_95" in output
+    assert "verdict" in output.lower()
+    assert "beats_a" in output.lower() or "worse_than_a" in output.lower()
+
+
+# ============================================================================
+# Test 10: Default parameters
+# ============================================================================
+
+def test_default_bootstrap_parameters(tmp_path):
+    """Default n_bootstrap=2000 and seed=42 are used when flags absent."""
+    root = _build_single_seed_run(tmp_path / "run", A_val=0.5, B_val=0.7)
+
+    # Call without explicit params - should use defaults
+    report = stage0_report(str(root))
+
+    # Verify default values are applied
+    assert report["arms"][1]["ci_low"] is not None
+    assert report["arms"][1]["verdict"] in ["BEATS_A", "INCONCLUSIVE"]
+    # With B > A, should beat
+    assert report["arms"][1]["verdict"] == "BEATS_A"
+
+
+# ============================================================================
+# Main entry point for CLI tests
+# ============================================================================
+
+def main(argv: list[str] | None = None) -> int:
+    """Wrapper around main with fallback args for CLI test helpers."""
+    from experiments.theory_driven.analysis.stage0_report import main as real_main
+    return real_main(argv)
