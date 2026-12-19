@@ -303,3 +303,162 @@ def test_empty_run_dir_csv_has_header_only(tmp_path, capsys):
     assert ir.main([str(root), "--csv"]) == 0
     assert capsys.readouterr().out.splitlines() == [",".join(ir.ARM_COLUMNS)]
 
+
+# --------------------------------------------------------------------------- filters / jsonl
+
+def test_arm_filter_restricts_report(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--arm", "P", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    arms = [row["arm"] for row in payload["arms"]]
+    assert arms == ["P"]
+    runs = [row["arm"] for row in payload["runs"]]
+    assert runs == ["P"]
+    assert set(payload["cost"]["by_arm"]) == {"P"}
+    assert payload["overview"]["runs"] == 1
+
+    assert ir.main([str(root), "--arm", "P"]) == 0
+    text = capsys.readouterr().out
+    assert "M@half_no_regress" not in text
+
+
+def test_repeatable_arm_filter_keeps_multiple_arms(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--arm", "P", "--arm", "M@half_no_regress", "--jsonl"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    arms = {json.loads(line)["arm"] for line in lines}
+    assert arms == {"P", "M@half_no_regress"}
+
+
+def test_unknown_arm_filter_yields_empty_report(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--arm", "nope", "--jsonl"]) == 0
+    assert capsys.readouterr().out.splitlines() == []
+    assert ir.main([str(root), "--arm", "nope", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["arms"] == []
+    assert payload["cost"]["total"] == "0"
+    assert payload["overview"]["lm_attempts"] == 0
+
+
+def test_status_code_filter_keeps_only_matching_lm_rows(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--status-code", "429", "--status-code", "400", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    rows = payload["failures"]["lm_calls_by_status_code"]
+    by_key = {(r["status_code"], r["retry_kind"]): r["count"] for r in rows}
+    assert by_key == {(429, "rate_limit"): 1, (400, None): 1}
+    assert payload["overview"]["lm_attempts"] == 2
+    # kept rows carry no countable cost: None and True are missing costs
+    assert payload["cost"]["total"] == "0"
+    assert payload["cost"]["counted"] == 0
+    assert payload["cost"]["missing"] == 2
+
+
+def test_status_code_filter_excludes_rows_without_code(tmp_path):
+    root = _build_run(tmp_path / "run")
+    report = ir.inspect_run(root, status_codes=[429])
+    assert report["overview"]["lm_attempts"] == 1
+    rows = report["failures"]["lm_calls_by_status_code"]
+    assert [(r["status_code"], r["retry_kind"], r["count"]) for r in rows] == [(429, "rate_limit", 1)]
+    cost = report["cost"]
+    assert cost["counted"] == 0 and cost["missing"] == 1
+    assert cost["total"] == Decimal("0")
+
+
+def test_status_code_filter_no_match_drops_all_lm_rows(tmp_path):
+    root = _build_run(tmp_path / "run")
+    report = ir.inspect_run(root, status_codes=[500])
+    assert report["overview"]["lm_attempts"] == 0
+    assert report["cost"]["total"] == Decimal("0")
+    assert report["failures"]["lm_errors_by_role_kind_status"] == []
+
+
+def test_arm_and_status_code_filters_compose(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--arm", "P", "--status-code", "429", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["arm"] for row in payload["arms"]] == ["P"]
+    rows = payload["failures"]["lm_calls_by_status_code"]
+    by_key = {(r["status_code"], r["retry_kind"]): r["count"] for r in rows}
+    assert by_key == {(429, "rate_limit"): 1}
+
+
+def test_non_int_status_code_rejected(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    with pytest.raises(SystemExit) as exc:
+        ir.main([str(root), "--status-code", "abc"])
+    assert exc.value.code == 2
+    assert "invalid int value" in capsys.readouterr().err
+
+
+def test_jsonl_is_mutually_exclusive_with_json_and_csv(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    for other in ("--json", "--csv"):
+        with pytest.raises(SystemExit) as exc:
+            ir.main([str(root), other, "--jsonl"])
+        assert exc.value.code == 2
+        assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_jsonl_one_compact_line_per_arm_with_exact_costs(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--jsonl"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        assert "\n" not in line
+        assert line.count("{") == 1 and ", " not in line and ": " not in line
+        row = json.loads(line)
+        assert row["cost"] == str(Decimal(row["cost"]))  # exact decimal string
+        Decimal(row["cost"])  # parses back exactly
+    by_arm = {json.loads(line)["arm"]: json.loads(line) for line in lines}
+    assert Decimal(by_arm["P"]["cost"]) == Decimal("0.3")
+    assert Decimal(by_arm["M@half_no_regress"]["cost"]) == Decimal("0.25")
+    assert by_arm["P"]["survival_rate"] == 0.5
+    assert set(by_arm["P"]) == set(ir.ARM_COLUMNS)
+
+
+def test_jsonl_respects_arm_filter_order_sorted(tmp_path, capsys):
+    root = _build_run(tmp_path / "run")
+    assert ir.main([str(root), "--arm", "M@half_no_regress", "--jsonl"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["arm"] == "M@half_no_regress"
+
+
+def test_filtered_inspection_is_read_only(tmp_path):
+    root = _build_run(tmp_path / "run")
+    before = _digests(root)
+    ir.inspect_run(root, arms=["P"], status_codes=[429])
+    ir.main([str(root), "--arm", "P", "--jsonl"])
+    ir.main([str(root), "--status-code", "429", "--jsonl"])
+    ir.main([str(root), "--arm", "P", "--status-code", "400", "--csv"])
+    assert _digests(root) == before
+
+
+def test_apply_filters_noop_without_filters():
+    data = {"results": [{"arm": "P"}], "lm_calls": [{"_arm": "P", "status_code": 429}],
+            "events": [{"_arm": "P"}], "canaries": [], "ledger": [], "warnings": []}
+    assert ir.apply_filters(data) is data
+    assert ir.apply_filters(data, arms=None, status_codes=None) is data
+
+
+def test_arm_filter_scopes_canary_and_ledger_rows(tmp_path):
+    root = _build_run(tmp_path / "run")
+    (root / "stage_y_summary.json").write_text(json.dumps(
+        {"passed": True, "status": "passed", "arm": "M@half_no_regress"}))
+    (root / "ledger.jsonl").write_text("\n".join([
+        json.dumps({"arm": "P", "cost": 0.1}),
+        json.dumps({"arm": "M@half_no_regress", "cost": 0.2}),
+        json.dumps({"note": "unattributable"}),
+    ]) + "\n")
+    report = ir.inspect_run(root, arms=["P"])
+    assert report["overview"]["canary_summaries"] == 1  # unattributable canary kept
+    assert report["overview"]["ledger_rows"] == 2
+    full = ir.inspect_run(root)
+    assert full["overview"]["canary_summaries"] == 2
+    assert full["overview"]["ledger_rows"] == 3
+
