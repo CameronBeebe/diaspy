@@ -1,9 +1,5 @@
 import dspy
 from .agents import (
-    ThesisAgent,
-    AntithesisAgent,
-    SynthesisAgent,
-    CriticAgent,
     ProDebateAgent,
     ConDebateAgent,
     ExpertAgent,

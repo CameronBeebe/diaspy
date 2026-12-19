@@ -1,4 +1,3 @@
-import os
 import dspy
 from dspy.teleprompt import BootstrapFewShot
 from .agents import (
@@ -10,7 +9,6 @@ from .agents import (
     ConDebateAgent,
     ExpertAgent,
 )
-from .responders import DialecticResponder
 
 # Example training data (expanded for debate and experts)
 trainset = [
@@ -49,8 +47,8 @@ def philosophical_metric(example, pred, trace=None):
     balanced = 1.0 if len(pred_str) > 50 and any(word in pred_str.lower() for word in ['balance', 'combine', 'reconcile', 'both', 'perspectives']) else 0.0
     
     # Mode-specific
-    debate_resolution = 1.0 if hasattr(pred, 'debate_history') and len(pred.debate_history) > 2 and any(word in pred_str.lower() for word in ['resolved', 'conclusion', 'final']) else 0.0
-    expert_diversity = 1.0 if hasattr(pred, 'expert_opinions') and len(pred.expert_opinions) > 1 and len(set(pred.expert_opinions.values())) == len(pred.expert_opinions) else 0.0
+    debate_resolution = 1.0 if hasattr(pred, 'debate_history') and len(getattr(pred, 'debate_history', [])) > 2 and any(word in pred_str.lower() for word in ['resolved', 'conclusion', 'final']) else 0.0
+    expert_diversity = 1.0 if hasattr(pred, 'expert_opinions') and len(getattr(pred, 'expert_opinions', {})) > 1 and len(set(getattr(pred, 'expert_opinions', {}).values())) == len(getattr(pred, 'expert_opinions', {})) else 0.0
     
     # Add base coherence score based on length and basic quality
     coherence = min(1.0, len(pred_str) / 200)  # Encourage substantial responses

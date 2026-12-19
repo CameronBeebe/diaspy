@@ -1,8 +1,6 @@
 import pytest
-import dspy
 from diaspy.responders import DialecticResponder
-from diaspy.agents import ThesisAgent, AntithesisAgent, SynthesisAgent, CriticAgent
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
 @pytest.fixture
 def mock_agents():
