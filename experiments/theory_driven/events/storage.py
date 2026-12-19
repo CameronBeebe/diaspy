@@ -3,9 +3,7 @@
 import json
 from pathlib import Path
 from typing import List
-from datetime import datetime
-
-from experiments.theory_driven.events.schema import EpistemicEvent
+from experiments.theory_driven.events.schema import EpistemicEvent, _utc_now
 
 
 class EventStorage:
@@ -42,8 +40,8 @@ class EventStorage:
         
         with open(filepath, 'w') as f:
             for event in events:
-                # Convert to JSON
-                event_dict = event.dict()
+                # Convert to JSON (model_dump + default=str keeps the historical JSONL layout)
+                event_dict = event.model_dump()
                 
                 # Write as JSONL (one JSON object per line)
                 f.write(json.dumps(event_dict, default=str) + "\n")
@@ -96,7 +94,7 @@ class EventStorage:
         Creates an index.json file with metadata about all event files.
         """
         index = {
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": _utc_now().isoformat(),
             "runs": {},
         }
         

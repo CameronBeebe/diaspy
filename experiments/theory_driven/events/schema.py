@@ -5,9 +5,14 @@ of events emitted during optimization.
 """
 
 from enum import Enum
-from typing import List, Optional, Dict, Any, Literal
-from datetime import datetime
-from pydantic import BaseModel, Field
+from typing import ClassVar, List, Optional, Dict, Any, Literal
+from datetime import datetime, timezone
+from pydantic import BaseModel, Field, field_serializer
+
+
+def _utc_now() -> datetime:
+    """Naive UTC timestamp (same value/shape as the deprecated datetime.utcnow())."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class LakatosLabel(str, Enum):
@@ -80,6 +85,8 @@ class Conjecture(BaseModel):
 
 class TestSelection(BaseModel):
     """Record of which test was chosen and why."""
+    __test__: ClassVar[bool] = False  # Not a pytest test class
+
     test_type: Literal["full_validation", "minibatch", "clause_test", "survival_check"] = Field(
         ...,
         description="Type of test"
@@ -108,6 +115,8 @@ class TestSelection(BaseModel):
 
 class TestOutcome(BaseModel):
     """Outcome of running a test."""
+    __test__: ClassVar[bool] = False  # Not a pytest test class
+
     passed: bool = Field(..., description="Whether test passed")
     score: float = Field(..., description="Test score (0-1)")
     
@@ -148,7 +157,7 @@ class OptimizationStep(BaseModel):
     
     # Identity
     step_id: str = Field(..., description="Unique step identifier")
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utc_now)
     
     # Context
     arm_name: str = Field(..., description="Which arm produced this step")
@@ -198,6 +207,10 @@ class OptimizationStep(BaseModel):
     mlflow_run_id: Optional[str] = Field(default=None, description="MLflow run ID")
     mlflow_span_id: Optional[str] = Field(default=None, description="MLflow span ID")
 
+    @field_serializer("timestamp", when_used="json")
+    def _serialize_timestamp(self, value: datetime) -> str:
+        return value.isoformat()
+
 
 class EpistemicEvent(BaseModel):
     """Top-level epistemic event.
@@ -211,7 +224,7 @@ class EpistemicEvent(BaseModel):
         ...,
         description="Type of event"
     )
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utc_now)
     
     # Experiment context
     experiment_name: str = Field(..., description="Experiment name")
@@ -224,7 +237,6 @@ class EpistemicEvent(BaseModel):
     # For initialization/finalization events
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Additional metadata")
     
-    class Config:
-        json_encoders = {
-            datetime: lambda v: v.isoformat(),
-        }
+    @field_serializer("timestamp", when_used="json")
+    def _serialize_timestamp(self, value: datetime) -> str:
+        return value.isoformat()
