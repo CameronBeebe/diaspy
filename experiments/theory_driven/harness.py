@@ -12,7 +12,7 @@ from experiments.theory_driven.arms import (
     BaseArm, GEPADefaultArm, PopperianArm, ProseCriticArm, MillianArm,
 )
 from experiments.theory_driven.benchmarks import (
-    BaseBenchmark, HotpotQABenchmark, HoVerBenchmark, PUPABenchmark,
+    BaseBenchmark, Banking77Benchmark, HotpotQABenchmark, HoVerBenchmark, PUPABenchmark,
 )
 from experiments.theory_driven.config import ExperimentConfig, ModelConfig, StageConfig
 from experiments.theory_driven.config.budget_tracker import UnifiedBudget
@@ -92,7 +92,8 @@ class ExperimentHarness:
     def create_benchmark(self, benchmark_name: str) -> BaseBenchmark:
         if self.benchmark_factory is not None:
             return self.benchmark_factory(benchmark_name)
-        classes = {"hotpotqa": HotpotQABenchmark, "hover": HoVerBenchmark, "pupa": PUPABenchmark}
+        classes = {"hotpotqa": HotpotQABenchmark, "banking77": Banking77Benchmark,
+                   "hover": HoVerBenchmark, "pupa": PUPABenchmark}
         if benchmark_name not in classes:
             raise ValueError(f"Unknown benchmark: {benchmark_name}")
         config = next((b for b in self.config.benchmarks if b.name == benchmark_name), None)
