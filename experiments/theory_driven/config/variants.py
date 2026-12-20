@@ -1,7 +1,7 @@
 """Stable stage arm identities; policy suffixes never change the base arm."""
 import re
 
-POLICIES = {"strict", "majority", "veto", "half_no_regress"}
+POLICIES = {"strict", "majority", "veto", "half_no_regress", "net_gain"}
 
 
 def parse_arm_variant(value: str) -> tuple[str, str | None]:

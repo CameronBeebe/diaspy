@@ -66,30 +66,48 @@ class ScorePolicy:
         n_kept = sum(all(kept(e) for e in rows) for rows in regressions.values())
         vetoed = [question for question, rows in regressions.items()
                   if any(e.role == "archive" and not kept(e) for e in rows)]
+        ce_deltas = [e.rewrite_score - e.parent_score for e in counterexamples
+                     if e.rewrite_score is not None]
+        reg_deltas = []
+        for rows in regressions.values():
+            for e in rows:
+                if e.rewrite_score is None:
+                    continue
+                reference = e.parent_score if e.reference_score is None else e.reference_score
+                reg_deltas.append(e.rewrite_score - reference)
+        net_delta = sum(ce_deltas) + sum(reg_deltas)
         if self.name == "strict":
             admitted = fixed == len(counterexamples) and n_kept == len(regressions)
         elif self.name == "half_no_regress":
             admitted = fixed > 0 and fixed * 2 >= len(counterexamples) and n_kept == len(regressions)
+        elif self.name == "net_gain":
+            # Lakatosian progressive: corroborated fix(es) plus positive total gain.
+            admitted = len(counterexamples) > 0 and fixed >= 1 and net_delta > self.eps
         else:
             # Empty regression groups are vacuously kept; a single real fix can pass.
             admitted = fixed * 2 > len(counterexamples) and (
                 not regressions or n_kept * 2 > len(regressions))
         reason = "passed" if admitted else "insufficient_fixes_or_regressions"
+        if self.name == "net_gain" and not admitted and counterexamples and fixed >= 1:
+            reason = "insufficient_net_gain"
         if self.name == "veto" and vetoed:
             admitted, reason = False, "archive_veto"
         if not counterexamples:
             admitted, reason = False, "no_corroborated_counterexample"
-        return admitted, {"reason": reason, "counterexamples_fixed": fixed,
-                          "counterexamples_total": len(counterexamples),
-                          "regressions_kept": n_kept, "regressions_total": len(regressions),
-                          "vetoed_questions": vetoed if self.name == "veto" else []}
+        explanation = {"reason": reason, "counterexamples_fixed": fixed,
+                       "counterexamples_total": len(counterexamples),
+                       "regressions_kept": n_kept, "regressions_total": len(regressions),
+                       "vetoed_questions": vetoed if self.name == "veto" else []}
+        if self.name == "net_gain":
+            explanation["net_delta"] = net_delta
+        return admitted, explanation
 
 
 def get_policy(name_or_policy: str | AdmissionPolicy, eps: float = 0.0) -> AdmissionPolicy:
     """Resolve a built-in policy or accept a caller-supplied policy object."""
     if not isinstance(name_or_policy, str):
         return name_or_policy
-    if name_or_policy not in {"strict", "majority", "veto", "half_no_regress"}:
+    if name_or_policy not in {"strict", "majority", "veto", "half_no_regress", "net_gain"}:
         raise ValueError(f"Unknown survival policy: {name_or_policy}")
     return ScorePolicy(name_or_policy, eps)
 
