@@ -362,72 +362,137 @@ class BayesianPopperianOptimizer:
         # Decompose into clauses
         clauses = self.decompose_instruction(current_instruction)
         
+        # Normalize clauses if decomposition returned an empty list
+        if not clauses:
+            clauses = [Clause(id=0, text=current_instruction, kind="procedure")]
+
+        def _with_instruction(inst: str) -> dspy.Module:
+            candidate = self.program.deepcopy()
+            cand_preds = list(candidate.predictors())
+            if cand_preds:
+                cand_sig = cast(type[dspy.Signature], cand_preds[0].signature)
+                cand_preds[0].signature = cand_sig.with_instructions(inst)
+            return candidate
+
+        def _apply_revision(inst: str, target: Clause, revised_text: str) -> str:
+            if target.text and target.text in inst:
+                return inst.replace(target.text, revised_text, 1).strip()
+            if not revised_text:
+                return inst
+            return f"{inst.rstrip()}\n{revised_text}".strip()
+
         # Optimization loop
         for iteration in range(self.max_iterations):
-            if self.budget_tracker.budget_exhausted:
+            if self.budget_tracker.budget_exhausted or not clauses:
                 break
-            
-            # Run validation and collect traces
+
+            # Sync current instruction onto active program before rollout
+            predictors[0].signature = signature.with_instructions(current_instruction)
+
+            # Sample a compact batch from trainset/valset so K-Jev gets multiple iterations within budget
+            probe_pool = self.trainset[:6] if self.trainset else self.valset[:6]
             traces = []
+            scored_examples: list[tuple[Any, float]] = []
             with dspy.context(lm=self.task_lm):
-                for ex in self.valset:
+                for ex in probe_pool:
+                    if self.budget_tracker.budget_exhausted:
+                        break
                     pred = self.program(**ex.inputs())
-                    score = self.metric(ex, pred, None, None, None).score
-                    
+                    res = self.metric(ex, pred, None, None, None)
+                    score = float(res.score)
+                    feedback = getattr(res, "feedback", "")
                     self.budget_tracker.record_task_call(
                         input_tokens=0,
                         output_tokens=0,
-                        metadata={"type": "validation", "iteration": iteration}
+                        metadata={"type": "validation", "iteration": iteration},
                     )
-                    
+                    scored_examples.append((ex, score))
                     traces.append({
                         "question": ex.question,
                         "prediction": str(pred),
                         "score": score,
+                        "feedback": feedback,
                     })
-            
-            # Estimate credences
+
+            if self.budget_tracker.budget_exhausted or not traces:
+                break
+
+            # Estimate per-clause blame credences via Jev (or verbal)
             traces_str = json.dumps(traces, indent=2)
             credences = self.estimate_credences(clauses, traces_str)
-            
-            # Select and test most suspect clause
-            clause, test_examples = self.select_test(clauses, credences, traces)
-            refuted, test_results = self.test_clause(
-                clause, test_examples, current_instruction
-            )
-            
-            # Log iteration
+            if not credences or len(credences) != len(clauses):
+                break
+            credence_by_id = {c.id: p for c, p in zip(clauses, credences)}
+
+            # Select suspect clause & severity test examples (2 failing + 1 passing from observed batch)
+            failing = [ex for ex, sc in scored_examples if sc < 1.0]
+            passing = [ex for ex, sc in scored_examples if sc >= 1.0]
+            clause, fallback_examples = self.select_test(clauses, credences, traces)
+            test_examples = (failing[:2] + passing[:1]) or fallback_examples
+            if not test_examples:
+                break
+
+            # Propose clause revision targeting the observed failures and run survival check
+            failure_trace = [t for t in traces if t["score"] < 1.0][:3] or traces[:3]
+            revised = self.revise_clause(clause, failure_trace)
+            proposed_instruction = _apply_revision(current_instruction, clause, revised)
+
+            # Evaluate parent vs proposed instruction on test_examples (real Popperian survival test)
+            parent_scores: list[float] = []
+            proposed_scores: list[float] = []
+            test_results: list[Dict[str, Any]] = []
+            candidate_prog = _with_instruction(proposed_instruction)
+            with dspy.context(lm=self.task_lm):
+                for ex in test_examples:
+                    if self.budget_tracker.budget_exhausted:
+                        break
+                    p_sc = next((sc for item, sc in scored_examples if item is ex), None)
+                    if p_sc is None:
+                        p_pred = self.program(**ex.inputs())
+                        p_sc = float(self.metric(ex, p_pred, None, None, None).score)
+                        self.budget_tracker.record_task_call(
+                            input_tokens=0, output_tokens=0,
+                            metadata={"type": "clause_parent", "clause_id": clause.id},
+                        )
+                    c_pred = candidate_prog(**ex.inputs())
+                    c_sc = float(self.metric(ex, c_pred, None, None, None).score)
+                    self.budget_tracker.record_task_call(
+                        input_tokens=0, output_tokens=0,
+                        metadata={"type": "clause_test", "clause_id": clause.id},
+                    )
+                    parent_scores.append(p_sc)
+                    proposed_scores.append(c_sc)
+                    test_results.append({
+                        "question": ex.question,
+                        "parent_score": p_sc,
+                        "proposed_score": c_sc,
+                    })
+
+            net_gain = sum(c - p for c, p in zip(proposed_scores, parent_scores))
+            admitted = bool(proposed_scores) and net_gain > 0.0 and proposed_instruction != current_instruction
+
             self.log.append({
                 "iteration": iteration,
                 "clause_id": clause.id,
                 "clause_text": clause.text,
-                "credence": credences[clause.id],
-                "refuted": refuted,
+                "credence": credence_by_id.get(clause.id, 0.0),
+                "refuted": admitted,
+                "net_gain": net_gain,
                 "test_results": test_results,
             })
-            
-            # Revise if refuted
-            if refuted:
-                revised = self.revise_clause(clause, test_results)
+
+            if admitted:
+                current_instruction = proposed_instruction
                 if revised:
-                    # Update instruction
-                    current_instruction = current_instruction.replace(
-                        clause.text, revised
-                    )
                     clause.text = revised
                 else:
-                    # Drop clause
-                    current_instruction = current_instruction.replace(clause.text, "")
                     clauses = [c for c in clauses if c.id != clause.id]
-        
-        # Final validation
-        # (would be done at end, counts toward budget)
-        
+
         # Update program instruction
         predictors[0].signature = signature.with_instructions(
             current_instruction
         )
-        
+
         return self.program
 
 

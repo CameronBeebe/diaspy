@@ -33,10 +33,10 @@ def scripted_lms(arm_index: int):
         [{"new_instruction": "Answer concisely using the retrieved evidence."}] * 100,
         adapter=dspy.JSONAdapter(),
     )
-    if arm_index == 2:  # K-Jev: critic role doubles as reflection LM
+    if arm_index == 2:  # K-Jev: 1-indexed id=1 verifies regression fix; combined dict serves decompose & revise
         critic = DummyLM(
-            [{"clauses": [{"id": 0, "text": "Answer the question.", "kind": "procedure"}]}] * 20
-            + [{"revised_clause": "Use supporting paragraphs."}] * 20,
+            [{"clauses": [{"id": 1, "text": "Answer the question.", "kind": "procedure"}],
+              "revised_clause": "Use supporting paragraphs."}] * 40,
             adapter=dspy.JSONAdapter(),
         )
     else:
