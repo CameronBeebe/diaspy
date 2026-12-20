@@ -9,7 +9,7 @@ from typing import Any, Callable
 import dspy
 
 from experiments.theory_driven.arms import (
-    BaseArm, GEPADefaultArm, PopperianArm, ProseCriticArm, MillianArm,
+    BaseArm, GEPADefaultArm, PopperianArm, ProseCriticArm, MillianArm, BayesianPopperianArm,
 )
 from experiments.theory_driven.benchmarks import (
     BaseBenchmark, Banking77Benchmark, HotpotQABenchmark, HoVerBenchmark, PUPABenchmark,
@@ -54,11 +54,16 @@ class GuardedBudget(UnifiedBudget):
 class ExperimentHarness:
     def __init__(self, config: ExperimentConfig, *,
                  lm_factory: Callable = create_lms,
-                 benchmark_factory: Callable | None = None):
+                 benchmark_factory: Callable | None = None,
+                 jev_client: Any = None):
         self.config = config
         self.results_dir = Path(config.results_dir)
         self.lm_factory = lm_factory
         self.benchmark_factory = benchmark_factory
+        # Injected offline Jev/TypeSafe client; used by K-Jev when the arm
+        # config does not already carry one. Keeps test doubles out of the
+        # fingerprinted arm config.
+        self.jev_client = jev_client
         self.lms: dict[str, Any] = {}
         self.canary: dict[str, Any] | None = None
 
@@ -74,10 +79,15 @@ class ExperimentHarness:
         if arm_config is None:
             raise ValueError(f"Unknown arm: {arm_name}")
         classes = {"gepa": GEPADefaultArm, "popperian": PopperianArm,
-                   "prose_critic": ProseCriticArm, "millian": MillianArm}
+                   "prose_critic": ProseCriticArm, "millian": MillianArm,
+                   "bayesian_jev": BayesianPopperianArm,
+                   "bayesian_verbal": BayesianPopperianArm}
         if arm_config.arm_type not in classes:
             raise NotImplementedError(f"Pilot-only arm: {arm_name}")
         kwargs = dict(arm_config.kwargs)
+        if arm_config.arm_type == "bayesian_jev" and self.jev_client is not None \
+                and "jev_client" not in kwargs:
+            kwargs["jev_client"] = self.jev_client
         if arm_config.arm_type in {"popperian", "millian"}:
             if survival_policy is not None:
                 kwargs["survival_policy"] = survival_policy
