@@ -15,8 +15,18 @@ def run_stage0(config: ExperimentConfig, *, harness: ExperimentHarness | None = 
                stage: StageConfig | None = None, resume_dir: str | Path | None = None) -> list[dict]:
     """Shared runtime path for injected offline LMs and real stage-zero execution."""
     stage = stage or config.get_stage_config(0)
-    if stage.stage_id != 0 or {parse_arm_variant(a)[0] for a in stage.arms} != {"A", "B", "M"}:
-        raise ValueError("Stage 0 requires A, B and M (policy variants allowed)")
+    if stage.stage_id != 0:
+        raise ValueError("Stage 0 requires stage_id 0")
+    registered = {arm.name for arm in config.arms + config.full_grid_arms}
+    for arm in stage.arms:
+        try:
+            base, _ = parse_arm_variant(arm)
+        except ValueError as error:
+            raise ValueError(f"Unknown arm: {arm}") from error
+        if base not in registered:
+            raise ValueError(f"Unknown arm: {arm}")
+    if not stage.arms:
+        raise ValueError("Stage 0 requires at least one arm")
     if len(stage.arms) != len(set(stage.arms)):
         raise ValueError("Stage arm variants must be unique")
     results = (harness or ExperimentHarness(config)).run_stage(stage, resume_dir=resume_dir)
@@ -58,9 +68,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--arms must name at least one arm")
         for arm in arms:
             try:
-                parse_arm_variant(arm)
+                base, _ = parse_arm_variant(arm)
             except ValueError as error:
                 parser.error(str(error))
+            if base not in {a.name for a in config.arms + config.full_grid_arms}:
+                parser.error(f"Unknown arm: {arm}")
         if len(arms) != len(set(arms)):
             parser.error("Stage arm variants must be unique")
         stage_config.arms = arms

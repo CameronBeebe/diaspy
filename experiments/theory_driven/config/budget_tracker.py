@@ -27,6 +27,13 @@ class UnifiedBudget:
         self.stop_calls: int | None = None
         self.lms: List[Any] = []
         self.roles: Dict[str, Any] = {}
+        # Manual accounting for calls that do not flow through an LM history
+        # (e.g. Jev/TypeSafe credence calls). Task/reflection rollouts are
+        # counted from LM histories, so record_task_call/record_reflection_call
+        # only append to the log to avoid double counting.
+        self._jev_calls = 0
+        self._jev_cost = 0.0
+        self._call_log: List[Dict[str, Any]] = []
         seen: set[int] = set()
         for role, lm in (roles or {}).items():
             if id(lm) not in seen:
@@ -40,10 +47,55 @@ class UnifiedBudget:
                 self.roles[f"lm_{len(self.lms)}"] = lm
 
     def used_calls(self) -> int:
-        return sum(len(lm.history) for lm in self.lms)
+        return sum(len(lm.history) for lm in self.lms) + self._jev_calls
 
     def used_usd(self) -> float:
-        return sum(float(entry.get("cost") or 0) for lm in self.lms for entry in lm.history)
+        return (sum(float(entry.get("cost") or 0) for lm in self.lms for entry in lm.history)
+                + self._jev_cost)
+
+    def record_task_call(self, input_tokens: int = 0, output_tokens: int = 0,
+                         provider_cost: Optional[float] = None,
+                         cost: Optional[float] = None,
+                         metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Log a task LM call. Units are counted from the LM history, not here."""
+        self._call_log.append({
+            "type": "task_lm",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost": cost if cost is not None else provider_cost,
+            "metadata": metadata or {},
+        })
+
+    def record_reflection_call(self, input_tokens: int = 0, output_tokens: int = 0,
+                               provider_cost: Optional[float] = None,
+                               cost: Optional[float] = None,
+                               metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Log a reflection/critic LM call. Units are counted from LM histories."""
+        self._call_log.append({
+            "type": "reflection_lm",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost": cost if cost is not None else provider_cost,
+            "metadata": metadata or {},
+        })
+
+    def record_jev_call(self, input_tokens: int = 0, output_tokens: int = 0,
+                        cost: float = 0.0,
+                        metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Record a Jev (TypeSafe) call. Jev calls have no LM history, so they
+        are counted here toward both units and dollars."""
+        self._jev_calls += 1
+        self._jev_cost += cost
+        self._call_log.append({
+            "type": "jev",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost": cost,
+            "metadata": metadata or {},
+        })
+
+    def get_call_log(self) -> List[Dict[str, Any]]:
+        return list(self._call_log)
 
     @property
     def total_units(self) -> int:
@@ -84,6 +136,7 @@ class UnifiedBudget:
             "task_lm_calls": role_calls.get("task", 0),
             "reflection_lm_calls": role_calls.get("reflection", 0),
             "critic_lm_calls": role_calls.get("critic", 0),
+            "jev_calls": self._jev_calls,
             "budget_exhausted": self.budget_exhausted,
         }
 

@@ -53,6 +53,36 @@ from experiments.theory_driven.events.schema import EpistemicEvent, LakatosLabel
 STAGE0_ARMS: tuple[str, ...] = ("A", "B@half_no_regress", "M@half_no_regress", "B@majority")
 BASELINE_ARM = "A"
 
+
+def _order_arms(arms: Iterable[str]) -> list[str]:
+    """Baseline 'A' first, then known default Stage-0 arms, then the rest alphabetically."""
+    seen = list(dict.fromkeys(arms))
+    present = set(seen)
+    ordered = [BASELINE_ARM] if BASELINE_ARM in present else []
+    ordered += [arm for arm in STAGE0_ARMS if arm != BASELINE_ARM and arm in present]
+    ordered += sorted(arm for arm in present if arm not in ordered)
+    return ordered
+
+
+def _discover_arms(data: dict[str, Any], audit: dict[str, Any]) -> list[str]:
+    """Every arm present in the loaded run (results, events, cost audit)."""
+    arms: set[str] = set()
+    for row in data["results"]:
+        arm = row.get("arm")
+        if arm:
+            arms.add(str(arm))
+    for event in data["events"]:
+        arm = event.get("_arm")
+        if arm is None:
+            arm = (event.get("metadata") or {}).get("arm_name")
+        if arm:
+            arms.add(str(arm))
+    for row in audit.get("arms", []):
+        arm = row.get("arm")
+        if arm:
+            arms.add(str(arm))
+    return _order_arms(arms)
+
 ARM_COLUMNS = [
     "arm", "runs", "scored_runs", "test_mean", "f1_delta_vs_A",
     "optimization_calls", "overshoot_calls", "cost", "survival_pass_rate",
@@ -297,8 +327,9 @@ def stage0_report(
 ) -> dict[str, Any]:
     """Stage-0 comparison report for ``run_dir`` without modifying it.
 
-    Compares stock GEPA (``A``) against the dialectical/Lakatosian arms. Only the
-    stage-0 arms are reported; other arms in the directory are ignored. Arms with
+    Compares stock GEPA (``A``) against the dialectical/Lakatosian arms. Every arm
+    present in the results directory is reported (baseline ``A`` first, then the
+    known default Stage-0 arms, then any additional arms alphabetically). Arms with
     no result rows are omitted. Read-only: the directory is never written.
 
     Args:
@@ -307,11 +338,11 @@ def stage0_report(
         bootstrap_n: Number of bootstrap resamples for CI (default 2000)
         bootstrap_seed: Random seed for reproducibility (default 42)
     """
-    wanted = list(STAGE0_ARMS if arms is None else arms)
-    data = apply_filters(load_run(run_dir), arms=wanted)
-    warnings: list[str] = list(data["warnings"])
-
     audit = audit_seeds(run_dir)
+    raw = load_run(run_dir)
+    wanted = _discover_arms(raw, audit) if arms is None else list(arms)
+    data = apply_filters(raw, arms=wanted)
+    warnings: list[str] = list(data["warnings"])
     audit_by_arm = {row["arm"]: row for row in audit["arms"]}
 
     analyzers = _arm_analyzers(data, wanted, warnings)

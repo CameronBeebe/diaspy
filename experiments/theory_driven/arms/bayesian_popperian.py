@@ -12,7 +12,7 @@ from typing import Callable, List, Dict, Any, Optional, Literal, cast
 import pydantic
 import dspy
 from experiments.theory_driven.arms.base import BaseArm
-from experiments.theory_driven.config.budget_tracker import BudgetTracker
+from experiments.theory_driven.config.budget_tracker import BudgetTracker, UnifiedBudget
 
 TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_MODEL = "jev-1.16.0"
@@ -108,7 +108,7 @@ class BayesianPopperianOptimizer:
         valset: list,
         task_lm: dspy.LM,
         reflection_lm: dspy.LM,
-        budget_tracker: BudgetTracker,
+        budget_tracker: BudgetTracker | UnifiedBudget,
         credence_method: Literal["jev", "verbal"] = "jev",
         max_iterations: int = 10,
         jev_client: Optional[JevClient] = None,
@@ -286,7 +286,11 @@ class BayesianPopperianOptimizer:
         passing = [ex for ex in self.trainset if hasattr(ex, "_score") and ex._score >= 1]
         
         test_examples = failing[:2] + passing[:1]
-        
+        if not test_examples:
+            # No scored examples available (e.g. fresh trainset): fall back to
+            # a few trainset examples so the severity test can run at all.
+            test_examples = list(self.trainset[:3])
+
         return clause, test_examples
     
     def test_clause(
@@ -301,7 +305,7 @@ class BayesianPopperianOptimizer:
         
         with dspy.context(lm=self.task_lm):
             for ex in test_examples:
-                pred = self.program(question=ex.question)
+                pred = self.program(**ex.inputs())
                 score = self.metric(ex, pred, None, None, None).score
                 
                 self.budget_tracker.record_task_call(
@@ -316,6 +320,8 @@ class BayesianPopperianOptimizer:
                 })
         
         # Clause is refuted if removing it improves scores
+        if not results:
+            return False, results
         mean_score = sum(r["score"] for r in results) / len(results)
         refuted = mean_score > 0.5  # Heuristic threshold
         
@@ -365,7 +371,7 @@ class BayesianPopperianOptimizer:
             traces = []
             with dspy.context(lm=self.task_lm):
                 for ex in self.valset:
-                    pred = self.program(question=ex.question)
+                    pred = self.program(**ex.inputs())
                     score = self.metric(ex, pred, None, None, None).score
                     
                     self.budget_tracker.record_task_call(
@@ -432,7 +438,7 @@ class BayesianPopperianArm(BaseArm):
         self,
         name: str,
         description: str,
-        budget_tracker: BudgetTracker,
+        budget_tracker: BudgetTracker | UnifiedBudget,
         credence_method: Literal["jev", "verbal"] = "jev",
         max_iterations: int = 10,
         jev_client: Optional[JevClient] = None,
@@ -440,7 +446,7 @@ class BayesianPopperianArm(BaseArm):
     ):
         """Initialize Bayesian/Popperian arm."""
         super().__init__(name, description, budget_tracker, **kwargs)
-        self.budget_tracker: BudgetTracker = budget_tracker
+        self.budget_tracker: BudgetTracker | UnifiedBudget = budget_tracker
         self.credence_method: Literal["jev", "verbal"] = credence_method
         self.max_iterations = max_iterations
         self.jev_client = jev_client
