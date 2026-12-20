@@ -7,11 +7,43 @@ severity (Popperian: would probably have failed if harmless).
 
 import os
 import json
+import urllib.request
 from typing import Callable, List, Dict, Any, Optional, Literal, cast
 import pydantic
 import dspy
 from experiments.theory_driven.arms.base import BaseArm
 from experiments.theory_driven.config.budget_tracker import BudgetTracker
+
+TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
+JEV_MODEL = "jev-1.16.0"
+# Jev pricing: $0.042 per million input tokens; output billed as free per spec.
+JEV_COST_PER_MILLION_INPUT = 0.042
+
+JevClient = Callable[[Dict[str, Any]], Dict[str, Any]]
+
+
+def _post_typesafe_systemone(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Default jev_client: POST the batched payload to TypeSafe System One."""
+    api_key = os.environ["TYPESAFE_API_KEY"]
+    request = urllib.request.Request(
+        TYPESAFE_SYSTEMONE_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _parse_noul(value: Any) -> float:
+    probability = float(value)
+    if not 0.0 <= probability <= 1.0:
+        raise ValueError(f"Jev noul probability out of range [0, 1]: {probability}")
+    return probability
 
 
 class Clause(pydantic.BaseModel):
@@ -79,6 +111,7 @@ class BayesianPopperianOptimizer:
         budget_tracker: BudgetTracker,
         credence_method: Literal["jev", "verbal"] = "jev",
         max_iterations: int = 10,
+        jev_client: Optional[JevClient] = None,
     ):
         """Initialize optimizer.
         
@@ -92,6 +125,10 @@ class BayesianPopperianOptimizer:
             budget_tracker: Budget tracker
             credence_method: "jev" for TypeSafe, "verbal" for verbalized
             max_iterations: Maximum optimization iterations
+            jev_client: Optional injected client ``payload -> response`` for the
+                batched TypeSafe System One call. Defaults to a stdlib urllib
+                POST to ``https://api.typesafe.ai/v1/systemone``; inject a fake
+                in unit tests to stay fully offline.
         """
         self.program = program
         self.metric = metric
@@ -102,6 +139,7 @@ class BayesianPopperianOptimizer:
         self.budget_tracker = budget_tracker
         self.credence_method = credence_method
         self.max_iterations = max_iterations
+        self.jev_client: JevClient = jev_client or _post_typesafe_systemone
         
         self.decompose = dspy.Predict(ClauseDecomposition)
         self.get_credences = dspy.Predict(ClauseCredenceRequest)
@@ -109,15 +147,13 @@ class BayesianPopperianOptimizer:
         
         self.log: List[Dict[str, Any]] = []
         
-        # Check TypeSafe availability for Jev
-        if credence_method == "jev":
+        # Check TypeSafe availability for Jev (only when no offline client is injected)
+        if credence_method == "jev" and jev_client is None:
             if not os.getenv("TYPESAFE_API_KEY"):
                 raise ValueError(
                     "K-Jev requires TYPESAFE_API_KEY environment variable. "
                     "Use K-verbal if TypeSafe is unavailable."
                 )
-            # Note: In real implementation, would import dspy.experimental.TypeSafe
-            # For now, we'll use standard prediction as placeholder
     
     def decompose_instruction(self, instruction: str) -> List[Clause]:
         """Decompose instruction into clauses."""
@@ -142,33 +178,89 @@ class BayesianPopperianOptimizer:
         For K-Jev: uses TypeSafe with Noul fields (probability field is credence)
         For K-verbal: uses verbalized confidence from reflection LM
         """
+        if self.credence_method == "jev":
+            return self._estimate_credences_jev(clauses, traces)
         with dspy.context(lm=self.reflection_lm):
-            if self.credence_method == "jev":
-                # Real implementation would use:
-                # result = dspy.experimental.TypeSafe(ClauseCredenceRequest)(
-                #     clauses=clauses, traces=traces
-                # )
-                # For now, placeholder
-                result = self.get_credences(clauses=clauses, traces=traces)
-                
-                # Record Jev call with special pricing
-                self.budget_tracker.record_jev_call(
-                    input_tokens=0,
-                    output_tokens=0,
-                    cost=0.0002,  # Approximate per spec
-                    metadata={"type": "jev_credence", "n_clauses": len(clauses)}
-                )
-            else:
-                # K-verbal: standard prediction
-                result = self.get_credences(clauses=clauses, traces=traces)
-                
-                self.budget_tracker.record_reflection_call(
-                    input_tokens=0,
-                    output_tokens=0,
-                    metadata={"type": "verbal_credence", "n_clauses": len(clauses)}
-                )
+            # K-verbal: standard prediction
+            result = self.get_credences(clauses=clauses, traces=traces)
+            
+            self.budget_tracker.record_reflection_call(
+                input_tokens=0,
+                output_tokens=0,
+                metadata={"type": "verbal_credence", "n_clauses": len(clauses)}
+            )
         
         return result.credences
+    
+    def _estimate_credences_jev(
+        self,
+        clauses: List[Clause],
+        traces: str
+    ) -> List[float]:
+        """One batched TypeSafe System One noul question per clause.
+
+        Payload matches the live TypeSafe `/v1/systemone` schema:
+        ``{"model": "jev-1.16.0", "state": {...}, "questions": {"c0": {"type": "noul", "instructions": ...}}}``.
+        Actual token usage and the resolved model are recorded in the budget
+        tracker from the response payload.
+        """
+        if not clauses:
+            return []
+        clause_keys = [f"c{clause.id}" for clause in clauses]
+        payload = {
+            "model": JEV_MODEL,
+            "state": {
+                "traces": traces,
+                "clauses": [
+                    {"id": key, "kind": clause.kind, "text": clause.text}
+                    for key, clause in zip(clause_keys, clauses)
+                ],
+            },
+            "questions": {
+                key: {
+                    "type": "noul",
+                    "instructions": (
+                        f"Based on the execution traces and feedback in state.traces, is clause "
+                        f"{key} ({clause.kind}: {clause.text!r}) implicated in causing the observed failures?"
+                    ),
+                }
+                for key, clause in zip(clause_keys, clauses)
+            },
+        }
+        response = self.jev_client(payload)
+        if not isinstance(response, dict):
+            raise ValueError(f"TypeSafe System One returned non-dict response: {type(response).__name__}")
+        answers = response.get("answers")
+        if not isinstance(answers, dict) or len(answers) != len(clauses):
+            raise ValueError(
+                f"TypeSafe System One returned {0 if not isinstance(answers, dict) else len(answers)} "
+                f"answers for {len(clauses)} clauses"
+            )
+        credences: List[float] = []
+        for key in clause_keys:
+            if key not in answers:
+                raise ValueError(f"TypeSafe System One response missing answer for clause {key}")
+            answer = answers[key]
+            if not isinstance(answer, dict):
+                raise ValueError(f"TypeSafe System One answer for {key} is not an object")
+            raw = answer.get("noul", answer.get("probability", answer.get("answer")))
+            if raw is None:
+                raise ValueError(f"TypeSafe System One answer for {key} carries no noul probability")
+            credences.append(_parse_noul(raw))
+
+        usage = response.get("usage") or {}
+        input_tokens = int(usage.get("input_tokens", 0) or 0)
+        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        resolved_model = str(response.get("model") or JEV_MODEL)
+        cost = input_tokens * JEV_COST_PER_MILLION_INPUT / 1_000_000
+        self.budget_tracker.record_jev_call(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost=cost,
+            metadata={"type": "jev_credence", "n_clauses": len(clauses),
+                      "model": resolved_model, "requested_model": JEV_MODEL}
+        )
+        return credences
     
     def select_test(
         self,
@@ -343,6 +435,7 @@ class BayesianPopperianArm(BaseArm):
         budget_tracker: BudgetTracker,
         credence_method: Literal["jev", "verbal"] = "jev",
         max_iterations: int = 10,
+        jev_client: Optional[JevClient] = None,
         **kwargs
     ):
         """Initialize Bayesian/Popperian arm."""
@@ -350,6 +443,7 @@ class BayesianPopperianArm(BaseArm):
         self.budget_tracker: BudgetTracker = budget_tracker
         self.credence_method: Literal["jev", "verbal"] = credence_method
         self.max_iterations = max_iterations
+        self.jev_client = jev_client
         self.optimizer: Optional[BayesianPopperianOptimizer] = None
     
     def compile(
@@ -377,6 +471,7 @@ class BayesianPopperianArm(BaseArm):
             budget_tracker=self.budget_tracker,
             credence_method=self.credence_method,
             max_iterations=self.max_iterations,
+            jev_client=self.jev_client,
         )
         
         return self.optimizer.optimize()

@@ -27,13 +27,20 @@ class Refutation(pydantic.BaseModel):
 class Critique(dspy.Signature):
     """Conjecture-and-refutation: a low score is an observation, not proof of a
     reasoning failure or instruction defect. Use the task and metric guidance in the feedback.
+    REQUIRED: whenever ANY minibatch example scores < 1.0 on a self-contained task (i.e. the failure
+    is not a missing-context retrieval failure where the needed evidence is absent from the input),
+    you MUST emit at least one falsifiable Refutation citing that failing example's index in
+    counterexample_ids. Do NOT bail out with an empty `refutations: []` list in that situation —
+    a batch containing a self-contained sub-1.0 example always justifies at least one falsifiable,
+    index-citing refutation. Only return an empty list when every sub-1.0 example is a missing-context
+    retrieval failure or otherwise unattributable to the instruction.
     Ground each falsifiable claim and proposed fix in the actual instruction, output, and available evidence;
     cite the numbered examples and rate severity. Distinguish output-contract mismatches,
     missing evidence, ambiguity, and demonstrated reasoning errors. Do not invent requirements
     or attribute instructions that are not present. Describe the observed mismatch and why
     the proposed instruction change could address it; do not assume a rewrite can supply
     missing evidence. Return an empty list when no instruction refutation is justified.
-    Never propose memorizing specific training queries, entities, or per-example answers into
+    Never propose memorizing specific training queries, entities, proper nouns, or per-example answers into
     the instruction: fixes must be generalizable disambiguation rules that transfer across
     classes/tasks and to unseen inputs, not lookup tables keyed to the training set. Reject
     any fix that names or encodes particular training examples; the instruction must remain a
@@ -89,7 +96,7 @@ class Rewrite(dspy.Signature):
     validate their diagnosis. Preserve the task's output contract and successful
     behavior. Do not invent requirements or missing evidence. If no supported change
     is justified by the supplied claims and observations, retain the current instruction.
-    Never memorize specific training queries, entities, or per-example answers into the
+    Never memorize specific training queries, entities, proper nouns, or per-example answers into the
     instruction; any change must express generalizable disambiguation rules that hold
     across classes/tasks and unseen examples. Do not embed lookup tables, verbatim
     training phrases, or label-specific trivia; the instruction must remain a general

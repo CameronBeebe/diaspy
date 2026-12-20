@@ -32,6 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", required=True, type=int, choices=[0])
     parser.add_argument("--benchmark", choices=["hotpotqa", "banking77"], default="hotpotqa",
                         help="Benchmark to run in stage 0 (default: hotpotqa)")
+    parser.add_argument("--arms",
+                        help="Comma-separated arm variants override (e.g. 'A,B@net_gain,B@half_no_regress,M@net_gain'); "
+                             "defaults to Stage 0's configured arms")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path, help="Resume completed matching arms from this results directory")
     parser.add_argument("--results-dir", type=Path, help="Override results output directory")
@@ -49,6 +52,18 @@ def main(argv: list[str] | None = None) -> int:
     config = ExperimentConfig()
     stage_config = config.get_stage_config(args.stage)
     stage_config.benchmarks = [args.benchmark]
+    if args.arms is not None:
+        arms = [arm.strip() for arm in args.arms.split(",") if arm.strip()]
+        if not arms:
+            parser.error("--arms must name at least one arm")
+        for arm in arms:
+            try:
+                parse_arm_variant(arm)
+            except ValueError as error:
+                parser.error(str(error))
+        if len(arms) != len(set(arms)):
+            parser.error("Stage arm variants must be unique")
+        stage_config.arms = arms
     if args.seeds is not None:
         stage_config.n_seeds = args.seeds
     if args.test_size is not None:
