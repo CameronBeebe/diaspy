@@ -122,6 +122,9 @@ class UnifiedBudget:
             role: sum(float(entry.get("cost") or 0) for entry in lm.history)
             for role, lm in self.roles.items()
         }
+        if self._jev_calls > 0 or self._jev_cost > 0.0:
+            role_calls["jev"] = self._jev_calls
+            role_costs["jev"] = self._jev_cost
         return {
             "max_units": self.max_units,
             "max_usd": self.max_usd,
@@ -137,6 +140,7 @@ class UnifiedBudget:
             "reflection_lm_calls": role_calls.get("reflection", 0),
             "critic_lm_calls": role_calls.get("critic", 0),
             "jev_calls": self._jev_calls,
+            "jev_cost": self._jev_cost,
             "budget_exhausted": self.budget_exhausted,
         }
 
