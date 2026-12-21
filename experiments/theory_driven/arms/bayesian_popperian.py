@@ -7,6 +7,9 @@ severity (Popperian: would probably have failed if harmless).
 
 import os
 import json
+import random as _random
+import time
+import urllib.error
 import urllib.request
 from typing import Callable, List, Dict, Any, Optional, Literal, cast
 import pydantic
@@ -22,21 +25,51 @@ JEV_COST_PER_MILLION_INPUT = 0.042
 JevClient = Callable[[Dict[str, Any]], Dict[str, Any]]
 
 
-def _post_typesafe_systemone(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Default jev_client: POST the batched payload to TypeSafe System One."""
+def _post_typesafe_systemone(
+    payload: Dict[str, Any],
+    *,
+    max_retries: int = 4,
+    backoff_seconds: float = 1.0,
+    timeout: float = 60.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Default jev_client: POST the batched payload to TypeSafe System One with retry on 429/529/5xx."""
     api_key = os.environ["TYPESAFE_API_KEY"]
-    request = urllib.request.Request(
-        TYPESAFE_SYSTEMONE_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.loads(response.read().decode("utf-8"))
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    for attempt in range(max_retries + 1):
+        request = urllib.request.Request(
+            TYPESAFE_SYSTEMONE_URL,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code in (429, 529) or (500 <= exc.code < 600)
+            if retryable and attempt < max_retries:
+                retry_after_hdr = exc.headers.get("Retry-After") if exc.headers else None
+                delay = backoff_seconds * (2 ** attempt)
+                if retry_after_hdr is not None:
+                    try:
+                        delay = max(delay, min(60.0, float(retry_after_hdr)))
+                    except (TypeError, ValueError):
+                        pass
+                sleep(min(60.0, delay))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < max_retries:
+                sleep(min(60.0, backoff_seconds * (2 ** attempt)))
+                continue
+            raise
+    raise RuntimeError("TypeSafe System One retries exhausted")
 
 
 def _parse_noul(value: Any) -> float:
@@ -112,6 +145,7 @@ class BayesianPopperianOptimizer:
         credence_method: Literal["jev", "verbal"] = "jev",
         max_iterations: int = 10,
         jev_client: Optional[JevClient] = None,
+        seed: Optional[int] = None,
     ):
         """Initialize optimizer.
         
@@ -139,7 +173,9 @@ class BayesianPopperianOptimizer:
         self.budget_tracker = budget_tracker
         self.credence_method = credence_method
         self.max_iterations = max_iterations
-        self.jev_client: JevClient = jev_client or _post_typesafe_systemone
+        self.jev_client: JevClient = jev_client if jev_client is not None else _post_typesafe_systemone
+        self.seed = seed
+        self._rng = _random.Random(seed) if seed is not None else None
         
         self.decompose = dspy.Predict(ClauseDecomposition)
         self.get_credences = dspy.Predict(ClauseCredenceRequest)
@@ -230,6 +266,25 @@ class BayesianPopperianOptimizer:
         response = self.jev_client(payload)
         if not isinstance(response, dict):
             raise ValueError(f"TypeSafe System One returned non-dict response: {type(response).__name__}")
+        # Always record paid API usage/cost BEFORE validating answers so malformed
+        # payloads never silently leak spend.
+        usage = response.get("usage") or {}
+        input_tokens = int(usage.get("input_tokens", 0) or 0)
+        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        resolved_model = str(response.get("model") or JEV_MODEL)
+        raw_cost = response.get("cost")
+        cost = (
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float))
+            else input_tokens * JEV_COST_PER_MILLION_INPUT / 1_000_000
+        )
+        self.budget_tracker.record_jev_call(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost=cost,
+            metadata={"type": "jev_credence", "n_clauses": len(clauses),
+                      "model": resolved_model, "requested_model": JEV_MODEL}
+        )
         answers = response.get("answers")
         if not isinstance(answers, dict) or len(answers) != len(clauses):
             raise ValueError(
@@ -248,18 +303,6 @@ class BayesianPopperianOptimizer:
                 raise ValueError(f"TypeSafe System One answer for {key} carries no noul probability")
             credences.append(_parse_noul(raw))
 
-        usage = response.get("usage") or {}
-        input_tokens = int(usage.get("input_tokens", 0) or 0)
-        output_tokens = int(usage.get("output_tokens", 0) or 0)
-        resolved_model = str(response.get("model") or JEV_MODEL)
-        cost = input_tokens * JEV_COST_PER_MILLION_INPUT / 1_000_000
-        self.budget_tracker.record_jev_call(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost=cost,
-            metadata={"type": "jev_credence", "n_clauses": len(clauses),
-                      "model": resolved_model, "requested_model": JEV_MODEL}
-        )
         return credences
     
     def select_test(
@@ -349,11 +392,17 @@ class BayesianPopperianOptimizer:
         
         return result.revised_clause
     
+    def _should_stop(self) -> bool:
+        """Check budget/runtime stop condition via callable protocol when available."""
+        if callable(self.budget_tracker):
+            return bool(self.budget_tracker(None))
+        return bool(self.budget_tracker.budget_exhausted)
+
     def optimize(self) -> dspy.Module:
         """Run the optimization loop."""
         # Get initial instruction
         predictors = list(self.program.predictors())
-        if not predictors:
+        if not predictors or self._should_stop():
             return self.program
         
         signature = cast(type[dspy.Signature], predictors[0].signature)
@@ -383,19 +432,23 @@ class BayesianPopperianOptimizer:
 
         # Optimization loop
         for iteration in range(self.max_iterations):
-            if self.budget_tracker.budget_exhausted or not clauses:
+            if self._should_stop() or not clauses:
                 break
 
             # Sync current instruction onto active program before rollout
             predictors[0].signature = signature.with_instructions(current_instruction)
 
-            # Sample a compact batch from trainset/valset so K-Jev gets multiple iterations within budget
-            probe_pool = self.trainset[:6] if self.trainset else self.valset[:6]
+            # Sample a compact batch from trainset/valset (seeded across iterations when seed is set)
+            source_pool = self.trainset if self.trainset else self.valset
+            if self._rng is not None and len(source_pool) > 6:
+                probe_pool = self._rng.sample(source_pool, 6)
+            else:
+                probe_pool = source_pool[:6]
             traces = []
             scored_examples: list[tuple[Any, float]] = []
             with dspy.context(lm=self.task_lm):
                 for ex in probe_pool:
-                    if self.budget_tracker.budget_exhausted:
+                    if self._should_stop():
                         break
                     pred = self.program(**ex.inputs())
                     res = self.metric(ex, pred, None, None, None)
@@ -414,7 +467,7 @@ class BayesianPopperianOptimizer:
                         "feedback": feedback,
                     })
 
-            if self.budget_tracker.budget_exhausted or not traces:
+            if self._should_stop() or not traces:
                 break
 
             # Estimate per-clause blame credences via Jev (or verbal)
@@ -423,6 +476,9 @@ class BayesianPopperianOptimizer:
             if not credences or len(credences) != len(clauses):
                 break
             credence_by_id = {c.id: p for c, p in zip(clauses, credences)}
+
+            if self._should_stop():
+                break
 
             # Select suspect clause & severity test examples (2 failing + 1 passing from observed batch)
             failing = [ex for ex, sc in scored_examples if sc < 1.0]
@@ -444,7 +500,7 @@ class BayesianPopperianOptimizer:
             candidate_prog = _with_instruction(proposed_instruction)
             with dspy.context(lm=self.task_lm):
                 for ex in test_examples:
-                    if self.budget_tracker.budget_exhausted:
+                    if self._should_stop():
                         break
                     p_sc = next((sc for item, sc in scored_examples if item is ex), None)
                     if p_sc is None:
@@ -454,6 +510,8 @@ class BayesianPopperianOptimizer:
                             input_tokens=0, output_tokens=0,
                             metadata={"type": "clause_parent", "clause_id": clause.id},
                         )
+                        if self._should_stop():
+                            break
                     c_pred = candidate_prog(**ex.inputs())
                     c_sc = float(self.metric(ex, c_pred, None, None, None).score)
                     self.budget_tracker.record_task_call(
@@ -543,6 +601,7 @@ class BayesianPopperianArm(BaseArm):
             credence_method=self.credence_method,
             max_iterations=self.max_iterations,
             jev_client=self.jev_client,
+            seed=self.kwargs.get("seed"),
         )
         
         return self.optimizer.optimize()

@@ -86,6 +86,7 @@ def provider_status(error: Exception) -> int | None:
         names = {cls.__name__ for cls in type(current).__mro__}
         for status, classes in (
             (404, {"NotFoundError", "LMUnsupportedModelError", "UnsupportedModelError"}),
+            (402, {"LMBillingError", "PaymentRequiredError", "InsufficientQuotaError"}),
             (401, {"AuthenticationError", "LMAuthError", "AuthError"}),
             (400, {"BadRequestError", "LMInvalidRequestError", "InvalidRequestError"}),
             (429, {"RateLimitError", "LMRateLimitError"}),
@@ -201,13 +202,13 @@ class ProviderRuntime:
                  sleep=time.sleep, random=random, clock=None, full_prompt_log: bool = False):
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer")
-        if not 0 <= backoff_seconds <= 3600:
+        if not math.isfinite(backoff_seconds) or not 0 <= backoff_seconds <= 3600:
             raise ValueError("backoff_seconds must be between 0 and 3600")
-        if timeout_seconds <= 0:
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
-        if max_delay_seconds <= 0:
+        if not math.isfinite(max_delay_seconds) or max_delay_seconds <= 0:
             raise ValueError("max_delay_seconds must be positive")
-        if max_retry_wall_seconds <= 0:
+        if not math.isfinite(max_retry_wall_seconds) or max_retry_wall_seconds <= 0:
             raise ValueError("max_retry_wall_seconds must be positive")
         if text_limit < 1:
             raise ValueError("text_limit must be positive")
@@ -254,7 +255,7 @@ class ProviderRuntime:
         if isinstance(getattr(lm, "_engine_spec", None), str):
             lm.kwargs["timeout"] = min(self.timeout_seconds,
                                        lm.kwargs.get("timeout") or self.timeout_seconds)
-        return GuardedLM(lm, self, role)
+        return GuardedLM(lm, self, role, strict_schema=strict_schema)
 
     def sanitize(self, value, *, truncate: bool = True) -> str:
         text = str(value)
@@ -330,6 +331,19 @@ class ProviderRuntime:
                     attempt_kwargs["timeout"] = min(kwargs["timeout"], remaining)
                 try:
                     result = lm(prompt, messages=messages, **attempt_kwargs)
+                    # Always extract real provider cost/usage if DSPy recorded the call,
+                    # even if we reject a late success past max_retry_wall_seconds.
+                    if len(lm.history) > history_size:
+                        entry = lm.history[-1]
+                        provider = serving_provider(entry.get("response"))
+                        if provider is not None:
+                            trace["provider"] = self.sanitize(provider)
+                        trace["usage"] = {key: value for key, value in entry.get("usage", {}).items()
+                                          if key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                                                     "input_tokens", "output_tokens")
+                                          and isinstance(value, (int, float))}
+                        cost = entry.get("cost")
+                        trace["cost"] = cost if isinstance(cost, (int, float)) else None
                     # A backend may ignore its timeout; never accept a late success.
                     if self._elapsed_clock() - retry_start_time >= self.max_retry_wall_seconds:
                         raise TimeoutError("retry wall time exceeded during provider call")
@@ -338,9 +352,11 @@ class ProviderRuntime:
                 except Exception as error:
                     status = provider_status(error)
                     trace.update(status_code=status, error=self.sanitize(error))
-                    # 400/401/404 fail fast even if the SDK wraps them in a transport class.
-                    kind = None if status in (400, 401, 404) else (
-                        "rate_limit" if status == 429 else "transient" if transient_kind(error) else None)
+                    # 400/401/402/404 fail fast even if the SDK wraps them in a transport class.
+                    is_fail_fast = status in (400, 401, 402, 404)
+                    kind = None if is_fail_fast else (
+                        "rate_limit" if status == 429 else "transient" if transient_kind(error) else None
+                    )
                     if kind is not None:
                         trace["retry_kind"] = kind
                         if kind == "transient":
@@ -376,9 +392,10 @@ class ProviderRuntime:
 
                         self._sleep(actual_delay)
                         continue
-                    if status in (400, 401, 404, 429) or kind == "transient":
-                        # Exhausted transient retries latch like an exhausted 429: the
-                        # run aborts instead of GEPA silently scoring the call as 0.
+                    if is_fail_fast or status == 429 or kind == "transient":
+                        # Fail-fast (400/401/402/404) and exhausted 429/transient
+                        # retries latch so GEPA aborts instead of hammering the API or
+                        # silently scoring failed examples as 0.0.
                         self.failure = ProviderFailure(self.sanitize(f"{role} {lm.model}: {error}"))
                         self.raise_if_failed()
                     raise
@@ -387,17 +404,6 @@ class ProviderRuntime:
             trace["response"] = self.sanitize(result)
             if self.full_prompt_log:
                 trace["full_response"] = self.sanitize(result, truncate=False)
-            if len(lm.history) > history_size:
-                entry = lm.history[-1]
-                provider = serving_provider(entry.get("response"))
-                if provider is not None:
-                    trace["provider"] = self.sanitize(provider)
-                trace["usage"] = {key: value for key, value in entry.get("usage", {}).items()
-                                  if key in ("prompt_tokens", "completion_tokens", "total_tokens",
-                                             "input_tokens", "output_tokens")
-                                  and isinstance(value, (int, float))}
-                cost = entry.get("cost")
-                trace["cost"] = cost if isinstance(cost, (int, float)) else None
             self.attempts.append(trace)
             return result
 
@@ -405,10 +411,11 @@ class ProviderRuntime:
 class GuardedLM(dspy.BaseLM):
     """Delegate public LM calls, before callback swallowing or engine retries."""
 
-    def __init__(self, lm, runtime: ProviderRuntime, role: str):
+    def __init__(self, lm, runtime: ProviderRuntime, role: str, *, strict_schema: bool = False):
         self._lm = lm
         self.runtime = runtime
         self.role = role
+        self._strict_schema = strict_schema
 
     def __getattr__(self, name):
         return getattr(self._lm, name)
@@ -448,4 +455,4 @@ class GuardedLM(dspy.BaseLM):
         copied = self._lm.copy(**kwargs)
         # Copies made by optimizers still belong to the same role/budget.
         copied.history = self._lm.history
-        return self.runtime.wrap(copied, self.role)
+        return self.runtime.wrap(copied, self.role, strict_schema=self._strict_schema)
